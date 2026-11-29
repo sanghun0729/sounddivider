@@ -6,7 +6,7 @@ if not defined VCToolsInstallDir (
 )
 if not exist build mkdir build
 rc /nologo /fobuild\mixer.res mixer.rc || exit /b 1
-cl /nologo /std:c++17 /utf-8 /EHsc /W4 /O2 /MT /DNOMINMAX /DUNICODE /D_UNICODE main.cpp build\mixer.res /Fobuild\main.obj /Febuild\BudsMixer.exe /link /subsystem:windows ole32.lib uuid.lib comctl32.lib shell32.lib user32.lib || exit /b 1
+cl /nologo /std:c++17 /utf-8 /EHsc /W4 /O2 /MT /DNOMINMAX /DUNICODE /D_UNICODE main.cpp build\mixer.res /Fobuild\main.obj /Febuild\SoundDivider.exe /link /subsystem:windows ole32.lib uuid.lib comctl32.lib shell32.lib user32.lib gdi32.lib || exit /b 1
 if /i "%~1"=="test" (
   cl /nologo /std:c++17 /utf-8 /EHsc /W4 /O2 /MT /DNOMINMAX /DUNICODE /D_UNICODE verify.cpp /Fobuild\verify.obj /Febuild\verify.exe /link ole32.lib uuid.lib || exit /b 1
   build\verify.exe || exit /b 1

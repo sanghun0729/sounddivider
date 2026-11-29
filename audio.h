@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "equalizer.h"
 
 using Microsoft::WRL::ComPtr;
 inline void check(HRESULT result, const char* step) {
@@ -111,7 +112,6 @@ struct Endpoint {
         check(render->ReleaseBuffer(frames, 0), "Release output");
     }
 };
-struct Stereo { float left = 0, right = 0; };
 // Independent device clocks may drift. Bound queued audio instead of accumulating latency.
 class Channel {
     std::array<Stereo, rate / 12> queue{};
@@ -134,12 +134,16 @@ public:
 struct Controls {
     std::atomic<int> game{100}, chat{100}, balance{0};
     std::atomic<bool> stop{false};
+    std::array<std::atomic<int>,bandHz.size()> bands{};
+    std::atomic<bool> eqOn{true};
+    Controls() { for (auto& band : bands) band.store(0); }
 };
 inline void mix(const std::array<std::wstring,3>& ids, Controls& control) {
     if (ids[0] == ids[1] || ids[1] == ids[2] || ids[0] == ids[2])
         throw std::runtime_error("Select three different endpoints");
     Endpoint game(ids[0], true), chat(ids[1], true), output(ids[2], false);
     Channel g, c;
+    Equalizer eq;
     game.start(); chat.start(); output.start();
     while (!control.stop.load()) {
         if (WaitForSingleObject(output.ready, 250) == WAIT_FAILED)
@@ -149,9 +153,13 @@ inline void mix(const std::array<std::wstring,3>& ids, Controls& control) {
         int balance = control.balance.load();
         float gameGain = control.game.load() * (100 - (std::max)(0,balance)) / 10000.f;
         float chatGain = control.chat.load() * (100 + (std::min)(0,balance)) / 10000.f;
+        Curve curve{};
+        if (control.eqOn.load())
+            for (size_t i=0;i<curve.size();++i) curve[i]=control.bands[i].load();
+        eq.configure(curve,rate);
         output.write([&](float* p, unsigned n){
             for (unsigned i = 0; i < n; ++i) {
-                Stereo a = g.pop(), b = c.pop();
+                Stereo a = eq.process(g.pop()), b = c.pop();
                 *p++ = std::clamp(a.left * gameGain + b.left * chatGain, -1.f, 1.f);
                 *p++ = std::clamp(a.right * gameGain + b.right * chatGain, -1.f, 1.f);
             }
