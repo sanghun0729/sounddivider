@@ -1,0 +1,160 @@
+#pragma once
+#include <windows.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
+#include <functiondiscoverykeys_devpkey.h>
+#include <wrl/client.h>
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using Microsoft::WRL::ComPtr;
+inline void check(HRESULT result, const char* step) {
+    if (FAILED(result)) {
+        char message[192];
+        sprintf_s(message, "%s (0x%08lX)", step, static_cast<unsigned long>(result));
+        throw std::runtime_error(message);
+    }
+}
+struct ComScope {
+    ComScope() { check(CoInitializeEx(nullptr, COINIT_MULTITHREADED), "COM"); }
+    ~ComScope() { CoUninitialize(); }
+};
+struct Device { std::wstring id, name; };
+inline ComPtr<IMMDeviceEnumerator> enumerator() {
+    ComPtr<IMMDeviceEnumerator> e;
+    check(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                           IID_PPV_ARGS(&e)), "Device enumerator");
+    return e;
+}
+inline std::vector<Device> devices() {
+    auto e = enumerator();
+    ComPtr<IMMDeviceCollection> list;
+    check(e->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &list), "List outputs");
+    UINT count = 0;
+    check(list->GetCount(&count), "Output count");
+    std::vector<Device> result;
+    for (UINT i = 0; i < count; ++i) {
+        ComPtr<IMMDevice> d;
+        ComPtr<IPropertyStore> props;
+        if (FAILED(list->Item(i, &d)) || FAILED(d->OpenPropertyStore(STGM_READ, &props))) continue;
+        LPWSTR id = nullptr;
+        PROPVARIANT name{};
+        if (SUCCEEDED(props->GetValue(PKEY_Device_FriendlyName, &name)) &&
+            name.vt == VT_LPWSTR && SUCCEEDED(d->GetId(&id)))
+            result.push_back({id, name.pwszVal});
+        CoTaskMemFree(id);
+        PropVariantClear(&name);
+    }
+    return result;
+}
+constexpr unsigned rate = 48000;
+struct Endpoint {
+    ComPtr<IAudioClient> client;
+    ComPtr<IAudioCaptureClient> capture;
+    ComPtr<IAudioRenderClient> render;
+    UINT32 capacity = 0;
+    HANDLE ready = nullptr;
+    Endpoint(const Endpoint&) = delete;
+    Endpoint(const std::wstring& id, bool loopback) {
+        auto e = enumerator();
+        ComPtr<IMMDevice> device;
+        check(e->GetDevice(id.c_str(), &device), "Open device");
+        check(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &client), "Audio client");
+        WAVEFORMATEX format{WAVE_FORMAT_IEEE_FLOAT, 2, rate, rate * 8, 8, 32, 0};
+        DWORD flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY |
+            (loopback ? AUDCLNT_STREAMFLAGS_LOOPBACK : AUDCLNT_STREAMFLAGS_EVENTCALLBACK);
+        check(client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 300000, 0, &format, nullptr),
+              loopback ? "Open loopback (stereo 48 kHz)" : "Open playback (stereo 48 kHz)");
+        check(client->GetBufferSize(&capacity), "Audio buffer");
+        if (loopback) check(client->GetService(IID_PPV_ARGS(&capture)), "Capture service");
+        else {
+            check(client->GetService(IID_PPV_ARGS(&render)), "Playback service");
+            HANDLE event = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+            if (!event) throw std::runtime_error("Playback event");
+            HRESULT hr = client->SetEventHandle(event);
+            if (FAILED(hr)) CloseHandle(event);
+            check(hr, "Playback notification");
+            ready = event;
+        }
+    }
+    void start() { check(client->Start(), "Start audio"); }
+    ~Endpoint() {
+        if (client) client->Stop();
+        render.Reset(); capture.Reset(); client.Reset();
+        if (ready) CloseHandle(ready);
+    }
+    template<class Consume> void drain(Consume consume) {
+        UINT32 next = 0;
+        for (;;) {
+            check(capture->GetNextPacketSize(&next), "Read capture status");
+            if (!next) return;
+            BYTE* data = nullptr; UINT32 frames = 0; DWORD flags = 0;
+            check(capture->GetBuffer(&data, &frames, &flags, nullptr, nullptr), "Read input");
+            consume((flags & AUDCLNT_BUFFERFLAGS_SILENT) ? nullptr :
+                    reinterpret_cast<float*>(data), frames);
+            check(capture->ReleaseBuffer(frames), "Release input");
+        }
+    }
+    template<class Fill> void write(Fill fill) {
+        UINT32 padding = 0;
+        check(client->GetCurrentPadding(&padding), "Playback status");
+        UINT32 frames = capacity - padding;
+        if (!frames) return;
+        BYTE* data = nullptr;
+        check(render->GetBuffer(frames, &data), "Write output");
+        fill(reinterpret_cast<float*>(data), frames);
+        check(render->ReleaseBuffer(frames, 0), "Release output");
+    }
+};
+struct Stereo { float left = 0, right = 0; };
+// Independent device clocks may drift. Bound queued audio instead of accumulating latency.
+class Channel {
+    std::array<Stereo, rate / 12> queue{};
+    size_t head = 0, size = 0;
+public:
+    void push(const float* data, unsigned frames) {
+        for (unsigned i = 0; i < frames; ++i) {
+            if (size == queue.size()) { head = (head + 1) % queue.size(); --size; }
+            auto& value = queue[(head + size++) % queue.size()];
+            value = data ? Stereo{data[2*i], data[2*i+1]} : Stereo{};
+        }
+    }
+    Stereo pop() {
+        if (!size) return {};
+        Stereo value = queue[head];
+        head = (head + 1) % queue.size(); --size;
+        return value;
+    }
+};
+struct Controls {
+    std::atomic<int> game{100}, chat{100}, balance{0};
+    std::atomic<bool> stop{false};
+};
+inline void mix(const std::array<std::wstring,3>& ids, Controls& control) {
+    if (ids[0] == ids[1] || ids[1] == ids[2] || ids[0] == ids[2])
+        throw std::runtime_error("Select three different endpoints");
+    Endpoint game(ids[0], true), chat(ids[1], true), output(ids[2], false);
+    Channel g, c;
+    game.start(); chat.start(); output.start();
+    while (!control.stop.load()) {
+        if (WaitForSingleObject(output.ready, 250) == WAIT_FAILED)
+            throw std::runtime_error("Output event failed");
+        game.drain([&](const float* p, unsigned n){ g.push(p,n); });
+        chat.drain([&](const float* p, unsigned n){ c.push(p,n); });
+        int balance = control.balance.load();
+        float gameGain = control.game.load() * (100 - (std::max)(0,balance)) / 10000.f;
+        float chatGain = control.chat.load() * (100 + (std::min)(0,balance)) / 10000.f;
+        output.write([&](float* p, unsigned n){
+            for (unsigned i = 0; i < n; ++i) {
+                Stereo a = g.pop(), b = c.pop();
+                *p++ = std::clamp(a.left * gameGain + b.left * chatGain, -1.f, 1.f);
+                *p++ = std::clamp(a.right * gameGain + b.right * chatGain, -1.f, 1.f);
+            }
+        });
+    }
+}
