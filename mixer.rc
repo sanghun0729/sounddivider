@@ -1,6 +1,8 @@
 #pragma code_page(65001)
 #include <windows.h>
 #include <commctrl.h>
+#include "version.h"
+200 RCDATA "distribution/publisher.pub"
 1 DIALOGEX 0,0,576,344
 STYLE DS_SETFONT | DS_CENTER | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
 CAPTION "Sound Divider"
@@ -62,10 +64,11 @@ BEGIN
     LTEXT "게임 쪽", -1, 374,196,49,12
     RTEXT "채팅 쪽", -1, 501,196,49,12
     LTEXT "오디오 장치", 104, 24,235,171,16
+    PUSHBUTTON "가상 오디오 설정", 35, 396,233,94,17, BS_OWNERDRAW
     PUSHBUTTON "새로 고침", 17, 496,233,55,17, BS_OWNERDRAW
     LTEXT "게임 출력", -1, 25,260,145,12
     LTEXT "채팅 출력", -1, 205,260,145,12
-    LTEXT "들을 이어폰", -1, 385,260,145,12
+    LTEXT "출력 장치", -1, 385,260,145,12
     COMBOBOX 10, 24,274,165,133, CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP
     COMBOBOX 11, 204,274,165,133, CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP
     COMBOBOX 12, 384,274,167,133, CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP
@@ -74,8 +77,8 @@ BEGIN
 END
 
 1 VERSIONINFO
-FILEVERSION 0,2,0,0
-PRODUCTVERSION 0,2,0,0
+FILEVERSION SD_VERSION_NUM
+PRODUCTVERSION SD_VERSION_NUM
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -84,9 +87,9 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "FileDescription", "Sound Divider"
-            VALUE "FileVersion", "0.2.0"
+            VALUE "FileVersion", SD_VERSION_STR
             VALUE "ProductName", "Sound Divider"
-            VALUE "ProductVersion", "0.2.0"
+            VALUE "ProductVersion", SD_VERSION_STR
         END
     END
     BLOCK "VarFileInfo"

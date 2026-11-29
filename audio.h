@@ -25,7 +25,13 @@ struct ComScope {
     ComScope() { check(CoInitializeEx(nullptr, COINIT_MULTITHREADED), "COM"); }
     ~ComScope() { CoUninitialize(); }
 };
-struct Device { std::wstring id, name; };
+struct Device { std::wstring id, name, description, adapter; };
+inline std::wstring deviceText(IPropertyStore* store,REFPROPERTYKEY key) {
+    PROPVARIANT value{};
+    std::wstring s;
+    if (SUCCEEDED(store->GetValue(key,&value)) && value.vt==VT_LPWSTR) s=value.pwszVal;
+    PropVariantClear(&value); return s;
+}
 inline ComPtr<IMMDeviceEnumerator> enumerator() {
     ComPtr<IMMDeviceEnumerator> e;
     check(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
@@ -47,7 +53,8 @@ inline std::vector<Device> devices() {
         PROPVARIANT name{};
         if (SUCCEEDED(props->GetValue(PKEY_Device_FriendlyName, &name)) &&
             name.vt == VT_LPWSTR && SUCCEEDED(d->GetId(&id)))
-            result.push_back({id, name.pwszVal});
+            result.push_back({id, name.pwszVal,deviceText(props.Get(),PKEY_Device_DeviceDesc),
+                               deviceText(props.Get(),PKEY_DeviceInterface_FriendlyName)});
         CoTaskMemFree(id);
         PropVariantClear(&name);
     }
@@ -59,18 +66,25 @@ struct Endpoint {
     ComPtr<IAudioCaptureClient> capture;
     ComPtr<IAudioRenderClient> render;
     UINT32 capacity = 0;
+    unsigned sampleRate = rate;
     HANDLE ready = nullptr;
     Endpoint(const Endpoint&) = delete;
-    Endpoint(const std::wstring& id, bool loopback) {
+    Endpoint(const std::wstring& id, bool loopback, unsigned requestedRate=rate) {
         auto e = enumerator();
         ComPtr<IMMDevice> device;
         check(e->GetDevice(id.c_str(), &device), "Open device");
         check(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &client), "Audio client");
-        WAVEFORMATEX format{WAVE_FORMAT_IEEE_FLOAT, 2, rate, rate * 8, 8, 32, 0};
+        sampleRate=requestedRate;
+        if (!sampleRate) {
+            WAVEFORMATEX* native=nullptr;
+            check(client->GetMixFormat(&native),"Read playback format");
+            sampleRate=native->nSamplesPerSec; CoTaskMemFree(native);
+        }
+        WAVEFORMATEX format{WAVE_FORMAT_IEEE_FLOAT, 2, sampleRate, sampleRate * 8, 8, 32, 0};
         DWORD flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY |
             (loopback ? AUDCLNT_STREAMFLAGS_LOOPBACK : AUDCLNT_STREAMFLAGS_EVENTCALLBACK);
         check(client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 300000, 0, &format, nullptr),
-              loopback ? "Open loopback (stereo 48 kHz)" : "Open playback (stereo 48 kHz)");
+              loopback ? "Open stereo loopback" : "Open stereo playback");
         check(client->GetBufferSize(&capacity), "Audio buffer");
         if (loopback) check(client->GetService(IID_PPV_ARGS(&capture)), "Capture service");
         else {
@@ -114,9 +128,10 @@ struct Endpoint {
 };
 // Independent device clocks may drift. Bound queued audio instead of accumulating latency.
 class Channel {
-    std::array<Stereo, rate / 12> queue{};
+    std::vector<Stereo> queue;
     size_t head = 0, size = 0;
 public:
+    explicit Channel(unsigned sampleRate) : queue(std::max(1u,sampleRate/12)) {}
     void push(const float* data, unsigned frames) {
         for (unsigned i = 0; i < frames; ++i) {
             if (size == queue.size()) { head = (head + 1) % queue.size(); --size; }
@@ -141,8 +156,9 @@ struct Controls {
 inline void mix(const std::array<std::wstring,3>& ids, Controls& control) {
     if (ids[0] == ids[1] || ids[1] == ids[2] || ids[0] == ids[2])
         throw std::runtime_error("Select three different endpoints");
-    Endpoint game(ids[0], true), chat(ids[1], true), output(ids[2], false);
-    Channel g, c;
+    Endpoint output(ids[2], false, 0);
+    Endpoint game(ids[0], true, output.sampleRate), chat(ids[1], true, output.sampleRate);
+    Channel g(output.sampleRate), c(output.sampleRate);
     Equalizer eq;
     game.start(); chat.start(); output.start();
     while (!control.stop.load()) {
@@ -156,7 +172,7 @@ inline void mix(const std::array<std::wstring,3>& ids, Controls& control) {
         Curve curve{};
         if (control.eqOn.load())
             for (size_t i=0;i<curve.size();++i) curve[i]=control.bands[i].load();
-        eq.configure(curve,rate);
+        eq.configure(curve,output.sampleRate);
         output.write([&](float* p, unsigned n){
             for (unsigned i = 0; i < n; ++i) {
                 Stereo a = eq.process(g.pop()), b = c.pop();

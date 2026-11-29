@@ -16,7 +16,7 @@ class Equalizer {
         bool active=false;
         void set(int hz, int db, unsigned sampleRate) {
             *this = {};
-            active = db != 0;
+            active = db != 0 && static_cast<unsigned>(hz)*2 < sampleRate;
             if (!active) return;
             // Constant-Q peaking filter, approximately one octave per band.
             double w = 6.283185307179586 * hz / sampleRate;

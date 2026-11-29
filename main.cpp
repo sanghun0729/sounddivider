@@ -4,6 +4,9 @@
 #include <future>
 #include <chrono>
 #include "theme.h"
+#include "updater.h"
+#include "version.h"
+#include "channels.h"
 
 namespace {
 std::wstring settingsFile() {
@@ -19,6 +22,10 @@ struct Window {
     std::vector<Device> options;
     Controls control;
     std::future<void> task;
+    std::future<std::optional<updates::Release>> updateCheck;
+    std::future<std::filesystem::path> package;
+    std::future<std::filesystem::path> driverSetup;
+    std::optional<updates::Release> offered;
     HFONT titleFont=nullptr, sectionFont=nullptr;
     int preset=0;
     bool live=false;
@@ -29,6 +36,41 @@ struct Window {
         return SendDlgItemMessageW(w,id,msg,a,b);
     }
     void status(const wchar_t* message) { SetDlgItemTextW(w,19,message); }
+    void checkForUpdate() {
+        updateCheck=updates::checkAtStartup(ini);
+        SetTimer(w,2,220,nullptr);
+    }
+    void pollUpdate() {
+        using namespace std::chrono_literals;
+        if(updateCheck.valid() && updateCheck.wait_for(0ms)==std::future_status::ready) {
+            KillTimer(w,2);
+            try { offered=updateCheck.get(); }
+            catch(const std::exception&) { return; } // Offline startup is normal.
+            if(!offered) return;
+            const std::string current=SD_VERSION_STR;
+            std::wstring prompt=L"Sound Divider "+std::wstring(offered->version.begin(),offered->version.end())+
+                 L" 버전이 있습니다. 지금 업데이트할까요?\n\n현재 버전 "+
+                 std::wstring(current.begin(),current.end())+
+                 L"\n업데이트하면 믹싱을 잠시 멈추고 새 버전으로 다시 시작합니다.";
+            if(MessageBoxW(w,prompt.c_str(),L"Sound Divider 업데이트",MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)!=IDYES)
+                return;
+            status(L"업데이트를 다운로드하고 서명을 확인하는 중입니다…");
+            package=updates::download(ini,*offered);
+            SetTimer(w,2,150,nullptr);
+        }
+        if(package.valid() && package.wait_for(0ms)==std::future_status::ready) {
+            KillTimer(w,2);
+            try {
+                auto file=package.get();
+                updates::startInstaller(file,*offered);
+            } catch(const std::exception&) {
+                status(L"업데이트 실패 · 현재 버전을 계속 사용할 수 있습니다.");
+                MessageBoxW(w,L"새 버전을 설치할 수 없습니다. 서버 연결과 설치 폴더의 쓰기 권한을 확인하세요.",
+                    L"Sound Divider 업데이트",MB_ICONWARNING); return;
+            }
+            close();
+        }
+    }
     void refresh() {
         std::array<std::wstring,3> chosen;
         for(int i=0;i<3;++i) {
@@ -36,6 +78,13 @@ struct Window {
             if(n>=0 && static_cast<size_t>(n)<options.size()) chosen[i]=options[n].id;
         }
         auto current=devices();
+        bool namesPending=false;
+        if(GetPrivateProfileIntW(L"VirtualAudio",L"PendingNames",0,ini.c_str()) && channels::available(current)) {
+            try {
+                channels::applyNames(current); current=devices();
+                WritePrivateProfileStringW(L"VirtualAudio",L"PendingNames",L"0",ini.c_str());
+            } catch(const std::exception&) { namesPending=true; }
+        }
         options=std::move(current);
         for (int i=0; i<3; ++i) {
             wchar_t saved[512]{};
@@ -45,15 +94,49 @@ struct Window {
             int selected = -1;
             for (size_t n=0; n<options.size(); ++n) {
                 auto& d = options[n];
-                send(10+i,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(d.name.c_str()));
+                int role=channels::role(d);
+                const wchar_t* display=(role>=0 && d.description==channels::names[role]) ?
+                    channels::names[role] : d.name.c_str();
+                send(10+i,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(display));
                 if (d.id == wanted) selected = static_cast<int>(n);
-                if (wanted.empty() && i < 2 && d.name.find(i == 0 ? L"Voicemeeter Input" :
-                                                        L"Voicemeeter AUX Input") == 0)
+                if (wanted.empty() && i < 2 && role==i)
                     selected = static_cast<int>(n);
             }
             send(10+i,CB_SETCURSEL,selected);
         }
-        status(L"세 장치를 확인하고 믹싱을 시작하세요.");
+        status(channels::available(options) ? L"세 장치를 확인하고 믹싱을 시작하세요." :
+            L"게임과 채팅용 장치가 없으면 ‘가상 오디오 설정’을 선택하세요.");
+        if(namesPending) status(L"장치 이름 적용을 기다리는 중입니다. 설치 후 ‘새로 고침’을 선택하세요.");
+    }
+    void setupChannels() {
+        auto list=devices();
+        if(channels::available(list)) {
+            if(MessageBoxW(w,L"기존 Voicemeeter 재생 장치 두 개를 사용합니다. Windows와 게임에 표시되는 이름을 변경할까요?\n\n게임   virtual audio(game)\n채팅   virtual audio(chat)",
+                L"가상 오디오 설정",MB_YESNO|MB_ICONQUESTION)!=IDYES) return;
+            channels::applyNames(list); refresh();
+            for(size_t n=0;n<options.size();++n) {
+                int role=channels::role(options[n]);
+                if(role>=0) send(10+role,CB_SETCURSEL,n);
+            }
+            status(L"가상 오디오 두 개를 설정했습니다."); return;
+        }
+        if(MessageBoxW(w,L"게임과 채팅용 가상 장치가 필요하면 VB-Audio의 Voicemeeter Banana 설치 프로그램을 공식 서버에서 내려받습니다.\n\n설치 창에서 진행 여부를 선택하세요. 관리자 승인 및 재부팅이 필요할 수 있습니다. 설치 후 두 장치에 virtual audio(game), virtual audio(chat) 이름을 적용합니다.\n\n설치를 준비할까요?",
+             L"가상 오디오 선택 설치",MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)!=IDYES) return;
+        driverSetup=updates::prepareDriverSetup();
+        EnableWindow(GetDlgItem(w,35),FALSE);
+        status(L"VB-Audio 공식 설치 프로그램을 다운로드하는 중입니다…");
+        SetTimer(w,3,200,nullptr);
+    }
+    void pollDriver() {
+        if(!driverSetup.valid() || driverSetup.wait_for(std::chrono::seconds(0))!=std::future_status::ready) return;
+        KillTimer(w,3); EnableWindow(GetDlgItem(w,35),!live);
+        try {
+            auto file=driverSetup.get(); updates::launchDriverSetup(w,file);
+            WritePrivateProfileStringW(L"VirtualAudio",L"PendingNames",L"1",ini.c_str());
+            status(L"VB-Audio 설치 후 새로 고침하거나 재부팅하면 가상 장치 이름이 적용됩니다.");
+        } catch(const std::exception&) {
+            status(L"가상 오디오 설치를 시작하지 못했습니다. 다시 시도할 수 있습니다.");
+        }
     }
     void sliders() {
         int g = static_cast<int>(send(13,TBM_GETPOS)), c = static_cast<int>(send(14,TBM_GETPOS));
@@ -118,9 +201,10 @@ struct Window {
         for (int i=0; i<3; ++i) {
             SetWindowSubclass(GetDlgItem(w,13+i),theme::sliderProc,1,0);
             int lo = i == 2 ? -100 : 0;
-            send(13+i,TBM_SETRANGE,TRUE,MAKELONG(lo,100));
+            int hi = i == 2 ? 100 : 200;
+            send(13+i,TBM_SETRANGE,TRUE,MAKELONG(lo,hi));
             int saved = static_cast<int>(GetPrivateProfileIntW(L"Levels",names[i],i==2 ? 0 : 100,ini.c_str()));
-            send(13+i,TBM_SETPOS,TRUE,std::clamp(saved,lo,100));
+            send(13+i,TBM_SETPOS,TRUE,std::clamp(saved,lo,hi));
         }
         send(15,TBM_SETTICFREQ,100);
         sliders(); refresh();
@@ -130,17 +214,18 @@ struct Window {
         RECT indicator=theme::units(w,14,328,18,332);
         InvalidateRect(w,&indicator,FALSE);
         for (int id : {10,11,12,17}) EnableWindow(GetDlgItem(w,id),!on);
+        EnableWindow(GetDlgItem(w,35),!on && !driverSetup.valid());
         SetDlgItemTextW(w,16,on ? L"믹싱 중지" : L"믹싱 시작");
     }
     void start() {
         std::array<std::wstring,3> ids;
         for (int i=0; i<3; ++i) {
             int n = static_cast<int>(send(10+i,CB_GETCURSEL));
-            if (n < 0) { status(L"게임, 디스코드, 이어폰 장치를 모두 선택하세요."); return; }
+            if (n < 0) { status(L"게임, 채팅, 출력 장치를 모두 선택하세요."); return; }
             ids[i] = options.at(n).id;
         }
         if (ids[0]==ids[1] || ids[0]==ids[2] || ids[1]==ids[2]) {
-            status(L"가상 출력 두 개와 이어폰을 각각 다른 장치로 선택하세요."); return;
+            status(L"게임, 채팅, 출력 장치를 각각 다르게 선택하세요."); return;
         }
         for (int i=0; i<3; ++i)
             WritePrivateProfileStringW(L"Devices",keys[i],ids[i].c_str(),ini.c_str());
@@ -178,7 +263,9 @@ INT_PTR CALLBACK dialog(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         if (msg == WM_INITDIALOG) {
             ui = new Window(w);
             SetWindowLongPtrW(w,DWLP_USER,reinterpret_cast<LONG_PTR>(ui));
-            ui->init(); return TRUE;
+            ui->init();
+            if(!lp) ui->checkForUpdate();
+            return TRUE;
         }
         if (!ui) return FALSE;
         switch (msg) {
@@ -212,11 +299,14 @@ INT_PTR CALLBACK dialog(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             case 31: ui->applyCurve(flat); return TRUE;
             case 32: ui->applyCurve(bass); return TRUE;
             case 33: ui->applyCurve(footsteps); return TRUE;
+            case 35: ui->setupChannels(); return TRUE;
             case IDCANCEL: ui->close(); return TRUE;
             } break;
         case WM_HSCROLL: ui->sliders(); return TRUE;
         case WM_VSCROLL: ui->readCurve(); return TRUE;
         case WM_TIMER:
+            if(wp==2) { ui->pollUpdate(); return TRUE; }
+            if(wp==3) { ui->pollDriver(); return TRUE; }
             if (ui->task.valid() && ui->task.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
                 ui->finish();
             return TRUE;
@@ -227,7 +317,8 @@ INT_PTR CALLBACK dialog(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     return FALSE;
 }
 }
-int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int) {
+int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR arguments,int) {
+    if(auto result=updates::handleInstallerCommand()) return *result;
     HANDLE single = CreateMutexW(nullptr,FALSE,L"Local\\BudsMixer.Gui.1");
     if (single && GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND existing = FindWindowW(L"#32770",L"Sound Divider");
@@ -241,7 +332,8 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int) {
         SetProcessDPIAware();
         INITCOMMONCONTROLSEX controls{sizeof(controls),ICC_BAR_CLASSES};
         InitCommonControlsEx(&controls);
-        if (DialogBoxParamW(instance,MAKEINTRESOURCEW(1),nullptr,dialog,0) == -1) code = 1;
+        bool skip=arguments && std::wstring(arguments)==L"--skip-update-once";
+        if (DialogBoxParamW(instance,MAKEINTRESOURCEW(1),nullptr,dialog,skip) == -1) code = 1;
     } catch (const std::exception& error) { MessageBoxA(nullptr,error.what(),"Sound Divider",MB_ICONERROR); code=1; }
     if (single) CloseHandle(single);
     return code;
