@@ -1,11 +1,13 @@
 """Release integration using a local HTTP feed, temporary database and in-memory external services."""
 import contextlib
+import base64
 import json
 from pathlib import Path
 import shutil
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 import urllib.request
 from http.server import ThreadingHTTPServer
 import sys
@@ -82,6 +84,18 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.gh.assets['SoundDivider-1.2.3.cdx.json'],self.get('/releases/1.2.3/sbom.cdx.json'))
         self.assertEqual(self.get('/stable/manifest'),self.gh.assets['manifest'])
         self.assertEqual(self.get('/stable/'+self.hash+'.exe'),self.gh.assets['SoundDivider.exe'])
+
+    def test_notice_image_and_guide_survive_retry(self):
+        self.stage(); self.activate()
+        with patch.object(release,'STORE',self.store), patch.object(release.subprocess,'run') as worker:
+            worker.return_value.returncode=0
+            worker.return_value.stdout=b'1579000000000000000'
+            release.retry(self.store,self.v,release.send_discord)
+            payload=json.loads(worker.call_args.kwargs['input'])
+            image=(self.store/'releases'/self.v/'mixer.png').read_bytes()
+            self.assertEqual(base64.b64decode(payload['imageBase64']),image)
+            self.assertEqual(sha(image),payload['imageSha256'])
+            self.assertTrue(any('virtual audio(chat)' in s for s in payload['usage']))
 
     def test_notice_only_retry(self):
         self.stage(); self.activate()

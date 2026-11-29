@@ -13,5 +13,5 @@ std::future<std::filesystem::path> download(const Release& release);
 void startInstaller(const std::filesystem::path& file,const Release& release);
 std::optional<int> handleInstallerCommand();
 std::future<std::filesystem::path> prepareDriverSetup();
-void launchDriverSetup(HWND owner,const std::filesystem::path& path);
+std::future<DWORD> installDriver(HWND owner,const std::filesystem::path& path);
 }

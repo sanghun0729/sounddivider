@@ -19,7 +19,7 @@ async function operation(label, action) {
     }
 }
 
-async function connect() {
+async function connect(withImage) {
     const dir = path.join(process.env.USERPROFILE, 'discordbotwindow');
     const fromBot = createRequire(path.join(dir, 'package.json'));
     const {REST, Routes, PermissionFlagsBits: bit} = fromBot('discord.js');
@@ -51,7 +51,9 @@ async function connect() {
         apply(rows.filter(o => o.id === guild));
         apply(rows.filter(o => o.type === 0 && o.id !== guild && owned.has(o.id)));
         apply(rows.filter(o => o.type === 1 && o.id === bot));
-        for (const name of ['ViewChannel','ReadMessageHistory','SendMessagesInThreads'])
+        const required=['ViewChannel','ReadMessageHistory','SendMessagesInThreads'];
+        if(withImage) required.push('AttachFiles');
+        for (const name of required)
             if (!(p & bit[name])) throw new Error('자료실에서 JustBot에 ' + name + ' 권한이 필요합니다.');
     }
     if (t.thread_metadata.archived && t.thread_metadata.locked)
@@ -59,40 +61,57 @@ async function connect() {
     return rest;
 }
 function content(item) {
+    const guide=item.usage ? ['**사용 방법**', ...item.usage.map((s,i)=>(i+1)+'. '+s), ''] : [];
     const message = ['**Sound Divider ' + item.version + ' 업데이트**', '',
-        ...item.notes.map(n => '• ' + n), '', '[구성 명세(SBOM)](' + item.sbom + ')',
+        ...item.notes.map(n => '• ' + n), '', ...guide, '[구성 명세(SBOM)](' + item.sbom + ')',
         '[Windows 다운로드](' + item.download + ')'].join('\n');
     if (message.length>2000) throw new Error('릴리스 노트가 Discord 한 메시지 길이를 초과합니다.');
     return message;
 }
 async function deliver(rest,item) {
     const text = content(item), first = text.split('\n')[0];
+    const filename='SoundDivider-'+item.version+'.png';
     let before;
     for (;;) {
         const query = new URLSearchParams({limit:'100'});
         if (before) query.set('before',before);
         const rows = await operation('게시글 기록 조회', () => rest.get(route,{query}));
         const prior = rows.find(m => m.author.id===bot && m.content.split('\n')[0]===first);
-        if (prior) return prior.id;
+        if (prior) {
+            if(item.imageSha256 && !prior.attachments?.some(a=>a.filename===filename))
+                throw new Error('해당 버전 공지는 이미 있지만 프로그램 화면 첨부가 없습니다.');
+            return prior.id;
+        }
         if (rows.length<100) break;
         before=rows.at(-1).id;
     }
     const nonce=createHash('sha256').update('Sound Divider:'+thread+':'+item.version).digest('hex').slice(0,24);
-    const sent = await operation('지정 게시글 공지 전송', () => rest.post(route,{body:{
-        content:text, nonce, enforce_nonce:true, allowed_mentions:{parse:[]}
-    }}));
+    const body={content:text, nonce, enforce_nonce:true, allowed_mentions:{parse:[]}};
+    const request={body};
+    if (item.imageSha256) {
+        const data=Buffer.from(item.imageBase64 || '', 'base64');
+        if (createHash('sha256').update(data).digest('hex')!==item.imageSha256)
+            throw new Error('공지 이미지가 배포 시점의 화면과 일치하지 않습니다.');
+        body.attachments=[{id:0,filename,description:'Sound Divider의 게임 EQ, 채널 볼륨 및 오디오 장치 선택 화면'}];
+        request.files=[{name:filename,data,contentType:'image/png'}];
+    }
+    const sent = await operation('지정 게시글 공지 전송', () => rest.post(route,request));
     if (sent.channel_id!==thread || sent.author.id!==bot || sent.content!==text)
         throw new Error('Discord 응답이 지정 게시글 또는 공지 본문과 다릅니다.');
+    if(item.imageSha256 && !sent.attachments?.some(a=>a.filename===filename))
+        throw new Error('Discord에서 프로그램 화면 첨부를 확인하지 못했습니다.');
     return sent.id;
 }
 module.exports={content,deliver};
 if(require.main===module) (async()=>{
-    const rest=await connect();
     if(process.argv[2]==='--check') {
+        const rest=await connect(true);
         await operation('게시글 기록 접근',()=>rest.get(route,{query:new URLSearchParams({limit:'1'})}));
-        console.log('JustBot · 자료실 · Sound Divider 게시글 · 열람/기록/게시 권한 확인'); return;
+        console.log('JustBot · 자료실 · Sound Divider 게시글 · 열람/기록/게시/첨부 권한 확인'); return;
     }
     if(process.argv[2]!=='--deliver') throw new Error('Expected --check or --deliver');
+    process.stdin.setEncoding('utf8');
     let input=''; for await(const data of process.stdin) input+=data;
-    console.log(await deliver(rest,JSON.parse(input)));
+    const item=JSON.parse(input);
+    console.log(await deliver(await connect(Boolean(item.imageSha256)),item));
 })().catch(e=>{ console.error(e.message); process.exitCode=1; });

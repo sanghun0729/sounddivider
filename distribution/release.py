@@ -1,5 +1,6 @@
 """Formal release stages called by publish.ps1. Verification precedes admission to the Discord outbox."""
 import argparse
+import base64
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,11 @@ ROOT=HERE.parent
 STORE=ROOT/'updates'
 THREAD='1576397437533429761'
 SEMVER=re.compile(r'(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)',re.ASCII)
+USAGE=[
+    'SoundDivider.exe를 실행하고 **가상 오디오 설치**를 누르세요. 새로 설치할 때는 Windows 관리자 승인을 하고, 재부팅 후 앱을 다시 여세요.',
+    '게임의 출력 장치를 **virtual audio(game)**, Discord의 설정 → 음성 및 비디오 → 출력 장치를 **virtual audio(chat)**으로 선택하세요.',
+    'Sound Divider의 **출력 장치**에서 이어폰이나 스피커를 고른 뒤 **믹싱 시작**을 누르세요. 게임 EQ와 두 채널의 볼륨을 각각 조절할 수 있습니다.',
+]
 
 
 def checked_version(value):
@@ -63,7 +69,9 @@ def stage(store,exe,version,digest,notesfile,github,buildinfo=None):
     notes=parse_notes(body)
     link=f'{WEB}/releases/download/v{version}/SoundDivider.exe'
     bom_link=f'{WEB}/releases/download/v{version}/SoundDivider-{version}.cdx.json'
-    formatted='\n'.join([f'**Sound Divider {version} 업데이트**','',*['• '+n for n in notes],'',
+    illustrated=tuple(map(int,version.split('.')))>=(0,3,2)
+    guide=['**사용 방법**',*[f'{i}. {s}' for i,s in enumerate(USAGE,1)],''] if illustrated else []
+    formatted='\n'.join([f'**Sound Divider {version} 업데이트**','',*['• '+n for n in notes],'',*guide,
                           f'[구성 명세(SBOM)]({bom_link})',f'[Windows 다운로드]({link})'])
     if len(formatted.encode('utf-16-le'))//2>2000: raise ValueError('공지 본문이 2,000자를 초과합니다.')
     folder=store/'releases'/version
@@ -77,6 +85,12 @@ def stage(store,exe,version,digest,notesfile,github,buildinfo=None):
             raise ValueError('Stored SBOM does not match the executable')
     item={'name':'Sound Divider','version':version,'notes':notes,'download':link,
           'sha256':digest,'sbomSha256':sha(bom),'sbom':bom_link}
+    if illustrated:
+        image=(ROOT/'docs'/'mixer.png').read_bytes()
+        if not image.startswith(b'\x89PNG\r\n\x1a\n') or len(image)>8*1024*1024:
+            raise ValueError('공지에 첨부할 프로그램 화면 PNG를 확인하세요.')
+        immutable(folder/'mixer.png',image)
+        item.update(usage=USAGE,imageSha256=sha(image))
     signed=(store/(digest+'.manifest')).read_bytes()
     github.publish(version,body,{'SoundDivider.exe':binary,f'SoundDivider-{version}.cdx.json':bom,
                                  'manifest':signed},release)
@@ -121,6 +135,10 @@ def enqueue_verified(store,item):
 
 
 def send_discord(item):
+    if 'imageSha256' in item:
+        image=(STORE/'releases'/checked_version(item['version'])/'mixer.png').read_bytes()
+        if sha(image)!=item['imageSha256']: raise ValueError('저장된 공지 이미지 해시 불일치')
+        item={**item,'imageBase64':base64.b64encode(image).decode('ascii')}
     run=subprocess.run(['node',str(HERE/'discord-notice.cjs'),'--deliver'],input=encode(item),
                        capture_output=True,timeout=150)
     if run.returncode:

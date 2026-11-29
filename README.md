@@ -7,7 +7,7 @@ Windows에서 게임과 디스코드 소리를 이어폰 하나로 듣는 2채�
 ## 실행
 
 1. [최신 릴리스](https://github.com/sanghun0729/sounddivider/releases/latest)에서 **SoundDivider.exe**를 받아 쓰기 가능한 폴더에 놓습니다. Windows 10(1803 이상)·11 x64용입니다.
-2. **가상 오디오 설정**을 누릅니다. 호환 장치가 있으면 기존 장치 두 개의 Windows 이름을 변경할 수 있습니다. 없으면 동의한 경우에만 VB-Audio 공식 서버에서 Voicemeeter Banana 설치 프로그램을 받아 엽니다. 제조사 설치 창에서 설치를 완료하고 요구되는 경우 재부팅합니다. 설치 파일과 압축 파일의 SHA-256은 앱이 확인합니다. [제조사 설치 안내](https://vb-audio.com/Voicemeeter/banana.htm)
+2. **가상 오디오 설치**를 누릅니다. 두 호환 장치가 있으면 이름과 게임·채팅 입력을 바로 설정합니다. 없으면 Sound Divider가 동의를 받은 뒤 VB-Audio 공식 서버에서 Voicemeeter Banana를 내려받아 해시를 확인합니다. Windows 관리자 승인을 하면 설치를 자동으로 진행합니다. 설치 후 PC를 재시작하고 Sound Divider를 열면 두 장치의 이름과 입력 선택을 마칩니다. Voicemeeter는 후원형 소프트웨어입니다. [VB-Audio 안내 및 후원](https://www.voicemeeter.com/)
 3. 게임 또는 Windows 기본 출력을 **virtual audio(game)**, 디스코드의 음성 및 비디오 출력을 **virtual audio(chat)**으로 지정합니다. Windows는 이름 뒤에 드라이버 제조사를 표시할 수 있습니다. 다른 가상 장치 두 개를 이미 사용한다면 직접 선택해도 됩니다.
 4. Sound Divider의 **출력 장치**에서 실제 스피커나 이어폰을 선택하고 **믹싱 시작**을 누릅니다.
 
@@ -38,6 +38,6 @@ v0.3.0 사용자는 기존 노트북 서버에 연결되면 시작 시 업데이
 
 1. `version.h`의 버전을 올리고 `release-notes/<버전>.md`에 실제 사용자 변경 사항을 한국어 글머리표로 적습니다. GitHub 릴리스 초안에 이미 작성한 노트나 `-NotesFile`로 지정한 파일도 사용할 수 있습니다. `build.cmd test`로 검증한 코드를 `main`에 커밋·푸시합니다.
 2. 이 노트북에서 `.\distribution\publish.ps1`을 실행합니다. 태그와 GitHub Release 초안을 만들고 실행 파일, 서명된 `manifest`, CycloneDX 1.6 SBOM을 올린 뒤 릴리스를 공개합니다. 구버전용 로컬 목록도 갱신합니다. 배포 스크립트는 로그인 없이 GitHub 최신 목록을 읽고 해당 버전의 실행 파일과 SBOM 해시를 검증합니다.
-3. 배포가 검증되면 JustBot이 스쿼드 놀이터 자료실의 기존 Sound Divider 스레드에 버전별 메시지 한 건을 추가합니다. 기존 v0.3.0은 SBOM만 소급 게시합니다. 로컬 빌드 및 별도 `-Store`로 실행하는 테스트는 공지를 보내지 않습니다.
+3. 배포가 검증되면 JustBot이 스쿼드 놀이터 자료실의 기존 Sound Divider 스레드에 버전별 메시지 한 건을 추가합니다. v0.3.2부터 공지에 사용 방법과 실제 프로그램 화면을 함께 게시합니다. UI가 바뀌면 배포 전에 `docs/mixer.png`도 갱신합니다. 기존 v0.3.0은 SBOM만 소급 게시합니다. 로컬 빌드 및 별도 `-Store`로 실행하는 테스트는 공지를 보내지 않습니다.
 
 공지 실패 시 콘솔에 이유와 재시도 명령이 표시됩니다. `.\distribution\publish.ps1 -RetryNotice <버전>`은 기록된 정식 배포 노트만 사용합니다. 배포 이력·오류·Discord 메시지 ID는 서버에서 제공하지 않는 `updates/release-notices.sqlite3`에 보관합니다. `node distribution/discord-notice.cjs --check`는 지정한 게시글과 봇 권한을 읽기 전용으로 확인합니다.

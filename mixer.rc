@@ -64,7 +64,7 @@ BEGIN
     LTEXT "게임 쪽", -1, 374,196,49,12
     RTEXT "채팅 쪽", -1, 501,196,49,12
     LTEXT "오디오 장치", 104, 24,235,171,16
-    PUSHBUTTON "가상 오디오 설정", 35, 396,233,94,17, BS_OWNERDRAW
+    PUSHBUTTON "가상 오디오 설치", 35, 396,233,94,17, BS_OWNERDRAW
     PUSHBUTTON "새로 고침", 17, 496,233,55,17, BS_OWNERDRAW
     LTEXT "게임 출력", -1, 25,260,145,12
     LTEXT "채팅 출력", -1, 205,260,145,12

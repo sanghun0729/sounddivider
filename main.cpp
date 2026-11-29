@@ -25,6 +25,8 @@ struct Window {
     std::future<std::optional<updates::Release>> updateCheck;
     std::future<std::filesystem::path> package;
     std::future<std::filesystem::path> driverSetup;
+    std::future<DWORD> driverInstall;
+    ULONGLONG detectUntil=0;
     std::optional<updates::Release> offered;
     HFONT titleFont=nullptr, sectionFont=nullptr;
     int preset=0;
@@ -77,15 +79,7 @@ struct Window {
             int n=static_cast<int>(send(10+i,CB_GETCURSEL));
             if(n>=0 && static_cast<size_t>(n)<options.size()) chosen[i]=options[n].id;
         }
-        auto current=devices();
-        bool namesPending=false;
-        if(GetPrivateProfileIntW(L"VirtualAudio",L"PendingNames",0,ini.c_str()) && channels::available(current)) {
-            try {
-                channels::applyNames(current); current=devices();
-                WritePrivateProfileStringW(L"VirtualAudio",L"PendingNames",L"0",ini.c_str());
-            } catch(const std::exception&) { namesPending=true; }
-        }
-        options=std::move(current);
+        options=devices();
         for (int i=0; i<3; ++i) {
             wchar_t saved[512]{};
             GetPrivateProfileStringW(L"Devices",keys[i],L"",saved,512,ini.c_str());
@@ -105,38 +99,91 @@ struct Window {
             send(10+i,CB_SETCURSEL,selected);
         }
         status(channels::available(options) ? L"세 장치를 확인하고 믹싱을 시작하세요." :
-            L"게임과 채팅용 장치가 없으면 ‘가상 오디오 설정’을 선택하세요.");
-        if(namesPending) status(L"장치 이름 적용을 기다리는 중입니다. 설치 후 ‘새로 고침’을 선택하세요.");
+            L"게임과 채팅용 장치가 없으면 ‘가상 오디오 설치’를 누르세요.");
+    }
+    void pendingNames(bool pending) {
+        if(!WritePrivateProfileStringW(L"VirtualAudio",L"PendingNames",pending? L"1":L"0",ini.c_str()))
+            throw std::runtime_error("Cannot save virtual audio setup state");
+    }
+    void configureChannels(const std::vector<Device>& list) {
+        channels::applyNames(list);
+        refresh();
+        if(!channels::available(options)) throw std::runtime_error("Virtual endpoints are not ready");
+        for(size_t n=0;n<options.size();++n) {
+            int role=channels::role(options[n]);
+            if(role<0) continue;
+            send(10+role,CB_SETCURSEL,n);
+            if(!WritePrivateProfileStringW(L"Devices",keys[role],options[n].id.c_str(),ini.c_str()))
+                throw std::runtime_error("Cannot save virtual audio channels");
+        }
+        pendingNames(false);
+        status(L"게임·채팅 채널을 설정했습니다. 출력 장치를 선택하고 믹싱을 시작하세요.");
+    }
+    void setupBusy(bool busy) {
+        for(int id : {16,17,35}) EnableWindow(GetDlgItem(w,id),!busy);
+    }
+    void awaitChannels() {
+        detectUntil=GetTickCount64()+30000;
+        setupBusy(true);
+        SetTimer(w,3,1000,nullptr);
+        status(L"Windows에서 게임·채팅 장치를 확인하는 중입니다…");
     }
     void setupChannels() {
         auto list=devices();
         if(channels::available(list)) {
             if(MessageBoxW(w,L"기존 Voicemeeter 재생 장치 두 개를 사용합니다. Windows와 게임에 표시되는 이름을 변경할까요?\n\n게임   virtual audio(game)\n채팅   virtual audio(chat)",
                 L"가상 오디오 설정",MB_YESNO|MB_ICONQUESTION)!=IDYES) return;
-            channels::applyNames(list); refresh();
-            for(size_t n=0;n<options.size();++n) {
-                int role=channels::role(options[n]);
-                if(role>=0) send(10+role,CB_SETCURSEL,n);
-            }
-            status(L"가상 오디오 두 개를 설정했습니다."); return;
+            pendingNames(true);
+            configureChannels(list); return;
         }
-        if(MessageBoxW(w,L"게임과 채팅용 가상 장치가 필요하면 VB-Audio의 Voicemeeter Banana 설치 프로그램을 공식 서버에서 내려받습니다.\n\n설치 창에서 진행 여부를 선택하세요. 관리자 승인 및 재부팅이 필요할 수 있습니다. 설치 후 두 장치에 virtual audio(game), virtual audio(chat) 이름을 적용합니다.\n\n설치를 준비할까요?",
+        if(MessageBoxW(w,L"VB-Audio의 Voicemeeter Banana를 설치하고 게임·채팅 채널을 자동으로 설정할까요?\n\nWindows 관리자 승인이 필요합니다. 드라이버 설치 후 PC를 재시작하고 Sound Divider를 열면 설정을 이어갑니다.\n\nVoicemeeter는 후원형 소프트웨어입니다. 개발사 및 후원 안내: www.voicemeeter.com",
              L"가상 오디오 선택 설치",MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)!=IDYES) return;
         driverSetup=updates::prepareDriverSetup();
-        EnableWindow(GetDlgItem(w,35),FALSE);
+        setupBusy(true);
         status(L"VB-Audio 공식 설치 프로그램을 다운로드하는 중입니다…");
         SetTimer(w,3,200,nullptr);
     }
     void pollDriver() {
-        if(!driverSetup.valid() || driverSetup.wait_for(std::chrono::seconds(0))!=std::future_status::ready) return;
-        KillTimer(w,3); EnableWindow(GetDlgItem(w,35),!live);
+        using namespace std::chrono_literals;
         try {
-            auto file=driverSetup.get(); updates::launchDriverSetup(w,file);
-            WritePrivateProfileStringW(L"VirtualAudio",L"PendingNames",L"1",ini.c_str());
-            status(L"VB-Audio 설치 후 새로 고침하거나 재부팅하면 가상 장치 이름이 적용됩니다.");
-        } catch(const std::exception&) {
-            status(L"가상 오디오 설치를 시작하지 못했습니다. 다시 시도할 수 있습니다.");
+            if(driverSetup.valid()) {
+                if(driverSetup.wait_for(0ms)!=std::future_status::ready) return;
+                auto file=driverSetup.get();
+                KillTimer(w,3);
+                pendingNames(true);
+                try { driverInstall=updates::installDriver(w,file); }
+                catch(...) { pendingNames(false); throw; }
+                if(!driverInstall.valid()) {
+                    pendingNames(false); setupBusy(false); status(L"가상 오디오 설치를 취소했습니다."); return;
+                }
+                status(L"가상 오디오를 설치하는 중입니다…");
+                SetTimer(w,3,500,nullptr); return;
+            }
+            if(driverInstall.valid()) {
+                if(driverInstall.wait_for(0ms)!=std::future_status::ready) return;
+                DWORD code=driverInstall.get();
+                if(code!=ERROR_SUCCESS && code!=ERROR_SUCCESS_REBOOT_REQUIRED && code!=ERROR_SUCCESS_REBOOT_INITIATED) {
+                    pendingNames(false);
+                    throw std::runtime_error("VB-Audio installer exit code "+std::to_string(code));
+                }
+                awaitChannels();
+            }
+            if(!detectUntil) return;
+            auto list=devices();
+            if(channels::available(list)) {
+                try { configureChannels(list); }
+                catch(const std::exception&) { if(GetTickCount64()<detectUntil) return; throw; }
+            } else if(GetTickCount64()<detectUntil) {
+                return;
+            } else {
+                status(L"가상 장치가 아직 준비되지 않았습니다. PC를 재시작한 뒤 Sound Divider를 열어 주세요.");
+            }
+        } catch(const std::exception& error) {
+            std::string reason=error.what();
+            auto message=L"가상 오디오 설정을 완료하지 못했습니다. "+std::wstring(reason.begin(),reason.end());
+            status(message.c_str());
         }
+        detectUntil=0; KillTimer(w,3); setupBusy(false);
     }
     void sliders() {
         int g = static_cast<int>(send(13,TBM_GETPOS)), c = static_cast<int>(send(14,TBM_GETPOS));
@@ -208,6 +255,7 @@ struct Window {
         }
         send(15,TBM_SETTICFREQ,100);
         sliders(); refresh();
+        if(GetPrivateProfileIntW(L"VirtualAudio",L"PendingNames",0,ini.c_str())) awaitChannels();
     }
     void running(bool on) {
         live=on;

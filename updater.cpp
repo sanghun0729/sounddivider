@@ -290,10 +290,21 @@ std::future<fs::path> prepareDriverSetup() {
         lockedHash(exe,driverExeHash,maxDriverBytes); return exe;
     });
 }
-void launchDriverSetup(HWND owner,const fs::path& path) {
+std::future<DWORD> installDriver(HWND owner,const fs::path& path) {
     auto lock=lockedHash(path,driverExeHash,maxDriverBytes);
     SHELLEXECUTEINFOW info{}; info.cbSize=sizeof(info); info.hwnd=owner; info.lpVerb=L"runas";
-    info.lpFile=path.c_str(); info.nShow=SW_SHOWNORMAL;
-    require(ShellExecuteExW(&info)!=FALSE,"Driver installation was cancelled or failed to start");
+    info.fMask=SEE_MASK_NOCLOSEPROCESS|SEE_MASK_NOASYNC;
+    info.lpFile=path.c_str(); info.lpParameters=L"-i -h"; info.nShow=SW_HIDE;
+    if(!ShellExecuteExW(&info)) {
+        if(GetLastError()==ERROR_CANCELLED) return {};
+        throw std::runtime_error("Cannot start elevated VB-Audio installer");
+    }
+    require(info.hProcess!=nullptr,"No driver installer process handle");
+    return background([process=Handle(info.hProcess)] {
+        DWORD code=0;
+        require(WaitForSingleObject(process.get(),INFINITE)==WAIT_OBJECT_0 &&
+                GetExitCodeProcess(process.get(),&code),"Cannot read driver installation result");
+        return code;
+    });
 }
 }
