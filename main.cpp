@@ -37,7 +37,7 @@ struct Window {
     }
     void status(const wchar_t* message) { SetDlgItemTextW(w,19,message); }
     void checkForUpdate() {
-        updateCheck=updates::checkAtStartup(ini);
+        updateCheck=updates::checkAtStartup();
         SetTimer(w,2,220,nullptr);
     }
     void pollUpdate() {
@@ -55,7 +55,7 @@ struct Window {
             if(MessageBoxW(w,prompt.c_str(),L"Sound Divider 업데이트",MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)!=IDYES)
                 return;
             status(L"업데이트를 다운로드하고 서명을 확인하는 중입니다…");
-            package=updates::download(ini,*offered);
+            package=updates::download(*offered);
             SetTimer(w,2,150,nullptr);
         }
         if(package.valid() && package.wait_for(0ms)==std::future_status::ready) {

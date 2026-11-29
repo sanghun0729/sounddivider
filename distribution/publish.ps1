@@ -42,16 +42,28 @@ try {
         if ((Get-FileHash -LiteralPath $package).Hash -ne $hash) { throw 'Stored package hash mismatch.' }
         [IO.File]::Delete($temp)
     } else { [IO.File]::Move($temp,$package) }
+    $payload = "SoundDivider/windows-x64/stable`n$version`n$hash`n"
+    $payloadHash = $sha.ComputeHash([Text.Encoding]::ASCII.GetBytes($payload))
+    # ECDSA signatures vary on each signing. Reuse the exact bytes across publishing retries.
+    $signed = Join-Path $storeDir ($hash + '.manifest')
+    if (![IO.File]::Exists($signed)) {
+        $signature = $signer.SignHash($payloadHash)
+        $hex = [BitConverter]::ToString($signature).Replace('-', '').ToLowerInvariant()
+        [IO.File]::WriteAllText($temp, "$payload$hex`n", [Text.Encoding]::ASCII)
+        [IO.File]::Move($temp,$signed)
+    }
+    $signedText = [IO.File]::ReadAllText($signed)
+    if ($signedText -cnotmatch ('\A' + [regex]::Escape($payload) + '([0-9a-f]{128})\n\z')) { throw 'Invalid stored manifest.' }
+    $hex = $Matches[1]
+    [byte[]]$signature = for ($i=0; $i -lt $hex.Length; $i+=2) { [Convert]::ToByte($hex.Substring($i,2),16) }
+    if (!$signer.VerifyHash($payloadHash,$signature)) { throw 'Invalid stored manifest signature.' }
     if ($official) {
         $stageArgs = @($releaseTool,'stage',$version,'--hash',$hash,'--buildinfo',[IO.Path]::ChangeExtension($exe.FullName,'.build.json'))
         if ($NotesFile) { $stageArgs += @('--notes',(Get-Item -LiteralPath $NotesFile).FullName) }
         python @stageArgs
         if ($LASTEXITCODE) { throw 'Official release staging failed. Discord was not called.' }
     }
-    $payload = "SoundDivider/windows-x64/stable`n$version`n$hash`n"
-    $signature = $signer.SignHash($sha.ComputeHash([Text.Encoding]::ASCII.GetBytes($payload)))
-    $hex = [BitConverter]::ToString($signature).Replace('-', '').ToLowerInvariant()
-    [IO.File]::WriteAllText($temp, "$payload$hex`n", [Text.Encoding]::ASCII)
+    [IO.File]::Copy($signed,$temp)
     if ([IO.File]::Exists($manifest)) { [IO.File]::Replace($temp,$manifest,[NullString]::Value) }
     else { [IO.File]::Move($temp,$manifest) }
     Write-Output "Published $version ($hash) to $storeDir"

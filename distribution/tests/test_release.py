@@ -40,6 +40,8 @@ class ReleaseTests(unittest.TestCase):
         self.exe=DIST.parent/'build'/'SoundDivider.exe'
         self.hash=sha(self.exe.read_bytes())
         shutil.copyfile(self.exe,self.store/(self.hash+'.exe'))
+        self.signed=f'SoundDivider/windows-x64/stable\n{self.v}\n{self.hash}\nfixture-signature\n'.encode('ascii')
+        (self.store/(self.hash+'.manifest')).write_bytes(self.signed)
         self.notes=self.store/'notes.md'
         self.notes.write_text('- 게임 볼륨을 따로 조절할 수 있습니다.',encoding='utf-8')
         self.gh=GithubFixture()
@@ -57,8 +59,13 @@ class ReleaseTests(unittest.TestCase):
         return release.stage(self.store,self.exe,self.v,self.hash,self.notes,self.gh)
 
     def activate(self):
-        (self.store/'manifest').write_text(f'SoundDivider/windows-x64/stable\n{self.v}\n{self.hash}\nfixture-signature\n',encoding='ascii')
-        item=release.verify_live(self.store,self.v,self.get)
+        (self.store/'manifest').write_bytes(self.signed)
+        def public_get(path):
+            if path=='latest/download/manifest': return self.gh.assets['manifest']
+            prefix=f'download/v{self.v}/'
+            self.assertTrue(path.startswith(prefix))
+            return self.gh.assets[path[len(prefix):]]
+        item=release.verify_live(self.store,self.v,public_get)
         release.enqueue_verified(self.store,item)
 
     def send(self,item):
@@ -73,6 +80,8 @@ class ReleaseTests(unittest.TestCase):
         sbom=json.loads(self.gh.assets['SoundDivider-1.2.3.cdx.json'])
         self.assertEqual(sbom['metadata']['component']['hashes'][0]['content'],self.hash)
         self.assertEqual(self.gh.assets['SoundDivider-1.2.3.cdx.json'],self.get('/releases/1.2.3/sbom.cdx.json'))
+        self.assertEqual(self.get('/stable/manifest'),self.gh.assets['manifest'])
+        self.assertEqual(self.get('/stable/'+self.hash+'.exe'),self.gh.assets['SoundDivider.exe'])
 
     def test_notice_only_retry(self):
         self.stage(); self.activate()
@@ -94,10 +103,16 @@ class ReleaseTests(unittest.TestCase):
         self.gh.fail=True
         with self.assertRaises(RuntimeError): self.stage()
         self.gh.fail=False; self.stage()
-        (self.store/'releases'/self.v/'sbom.cdx.json').write_bytes(b'corrupted')
+        self.gh.assets['SoundDivider-1.2.3.cdx.json']=b'corrupted'
         with self.assertRaisesRegex(RuntimeError,'다운로드 검증 실패'): self.activate()
         with self.assertRaisesRegex(ValueError,'배포 성공'): release.retry(self.store,self.v,self.send)
         self.assertFalse(self.sent)
+
+    def test_stale_latest_manifest_blocks_notice(self):
+        self.stage()
+        self.gh.assets['manifest']=b'old manifest'
+        with self.assertRaisesRegex(RuntimeError,'업데이트 목록'): self.activate()
+        with self.assertRaisesRegex(ValueError,'배포 성공'): release.retry(self.store,self.v,self.send)
 
 
 if __name__=='__main__': unittest.main()

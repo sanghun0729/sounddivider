@@ -28,16 +28,16 @@ Windows에서 Visual Studio C++ Build Tools와 Windows SDK를 설치한 후 `bui
 
 ## 클라이언트 업데이트
 
-v0.3.0부터 시작할 때 노트북의 서명된 배포 목록을 백그라운드에서 확인합니다. 새 버전이 있으면 현재 버전과 새 버전을 표시합니다. **예**를 누르면 실행 파일을 검증하고 믹서를 종료한 뒤 교체·재시작합니다. **아니요**를 누르면 파일을 받지 않고 다음 실행 때 다시 확인합니다. 서버가 오프라인이어도 믹서를 사용할 수 있습니다. v0.2.0에는 업데이트 확인 기능이 없어 최초 한 번은 새 실행 파일을 직접 받아야 합니다.
+v0.3.1부터 앱을 시작하면 GitHub Releases에서 서명된 최신 버전 정보를 확인합니다. 새 버전이 있으면 현재 버전과 새 버전을 표시합니다. **예**를 누르면 해당 버전의 실행 파일을 GitHub에서 받아 SHA-256과 제품 버전을 확인하고 믹서를 재시작합니다. **아니요**를 누르면 파일을 받지 않고 다음 실행 때 다시 확인합니다. 인터넷 연결 없이도 믹서를 사용할 수 있습니다.
 
-배포 주소는 `http://102laptop:48721/SoundDivider.exe`입니다. 다른 PC에서는 노트북이 켜져 있고 같은 LAN 또는 연결된 VPN에서 접근할 수 있어야 합니다. 호스트 이름을 찾지 못하는 PC는 `%LOCALAPPDATA%\BudsMixer\settings.ini`의 `[Updates]` 섹션에 `Host=노트북의_IP주소`를 지정할 수 있습니다.
+v0.3.0 사용자는 기존 노트북 서버에 연결되면 시작 시 업데이트를 받을 수 있습니다. 외부 네트워크에서 v0.3.0을 사용하거나 v0.2.0을 사용하는 경우에는 한 번만 앱을 닫고 기존 파일을 최신 실행 파일로 교체하세요. 이후부터는 GitHub 계정이나 노트북 연결 없이 업데이트를 받을 수 있습니다. [최신 실행 파일 다운로드](https://github.com/sanghun0729/sounddivider/releases/latest/download/SoundDivider.exe)
 
 ## 노트북에서 새 버전 배포
 
-프로젝트 경로는 `D:\Codex\SoundDivider`입니다. 이 노트북의 사용자 시작프로그램에 등록한 서버는 로그인 시 `pythonw.exe distribution\server.py`로 실행됩니다. 기본 설치 파일, 서명된 목록, 해시로 지정한 배포 파일만 제공합니다.
+프로젝트 경로는 `D:\Codex\SoundDivider`입니다. 노트북은 릴리스 서명과 게시에 사용합니다. 로그인 시 실행되는 `distribution\server.py`는 v0.3.0 클라이언트의 전환용 다운로드를 제공합니다.
 
 1. `version.h`의 버전을 올리고 `release-notes/<버전>.md`에 실제 사용자 변경 사항을 한국어 글머리표로 적습니다. GitHub 릴리스 초안에 이미 작성한 노트나 `-NotesFile`로 지정한 파일도 사용할 수 있습니다. `build.cmd test`로 검증한 코드를 `main`에 커밋·푸시합니다.
-2. 이 노트북에서 `.\distribution\publish.ps1`을 실행합니다. 검증한 커밋의 태그, GitHub Release, 실행 파일, CycloneDX 1.6 SBOM을 게시한 뒤 노트북의 서명된 배포 목록을 교체합니다. 사용자가 받는 두 경로의 파일 해시를 확인합니다. 노트북의 버전별 배포 정보와 SBOM은 `/releases/<버전>/release.json` 및 `/releases/<버전>/sbom.cdx.json`에서 받을 수 있습니다.
+2. 이 노트북에서 `.\distribution\publish.ps1`을 실행합니다. 태그와 GitHub Release 초안을 만들고 실행 파일, 서명된 `manifest`, CycloneDX 1.6 SBOM을 올린 뒤 릴리스를 공개합니다. 구버전용 로컬 목록도 갱신합니다. 배포 스크립트는 로그인 없이 GitHub 최신 목록을 읽고 해당 버전의 실행 파일과 SBOM 해시를 검증합니다.
 3. 배포가 검증되면 JustBot이 스쿼드 놀이터 자료실의 기존 Sound Divider 스레드에 버전별 메시지 한 건을 추가합니다. 기존 v0.3.0은 SBOM만 소급 게시합니다. 로컬 빌드 및 별도 `-Store`로 실행하는 테스트는 공지를 보내지 않습니다.
 
 공지 실패 시 콘솔에 이유와 재시도 명령이 표시됩니다. `.\distribution\publish.ps1 -RetryNotice <버전>`은 기록된 정식 배포 노트만 사용합니다. 배포 이력·오류·Discord 메시지 ID는 서버에서 제공하지 않는 `updates/release-notices.sqlite3`에 보관합니다. `node distribution/discord-notice.cjs --check`는 지정한 게시글과 봇 권한을 읽기 전용으로 확인합니다.

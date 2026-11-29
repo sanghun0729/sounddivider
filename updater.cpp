@@ -18,7 +18,7 @@ namespace fs=std::filesystem;
 using Bytes=std::vector<unsigned char>;
 namespace {
 constexpr size_t maxPackage=16*1024*1024;
-constexpr int port=48721;
+const std::wstring releasesPath=L"/sanghun0729/sounddivider/releases/";
 struct Close { void operator()(HANDLE h) const { CloseHandle(h); } };
 struct HttpClose { void operator()(HINTERNET h) const { WinHttpCloseHandle(h); } };
 using Handle=std::unique_ptr<void,Close>;
@@ -30,25 +30,17 @@ template<typename F> auto background(F fn) {
     std::thread(std::move(task)).detach();
     return result;
 }
-std::wstring host(const std::wstring& settings) {
-    wchar_t value[256]{};
-    GetPrivateProfileStringW(L"Updates",L"Host",L"102laptop",value,256,settings.c_str());
-    std::wstring name=value;
-    require(!name.empty() && name.find_first_not_of(
-        L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-")==name.npos,"Invalid server name");
-    return name;
-}
-Bytes fetch(const std::wstring& name,const std::wstring& path,size_t limit) {
-    Http session(WinHttpOpen(L"SoundDivider",WINHTTP_ACCESS_TYPE_NO_PROXY,
+Bytes fetch(const std::wstring& path,size_t limit) {
+    Http session(WinHttpOpen(L"SoundDivider",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                              WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0));
     require(bool(session),"Open network session");
-    WinHttpSetTimeouts(session.get(),1800,2200,3500,4500);
-    Http conn(WinHttpConnect(session.get(),name.c_str(),port,0));
+    WinHttpSetTimeouts(session.get(),5000,10000,15000,15000);
+    Http conn(WinHttpConnect(session.get(),L"github.com",INTERNET_DEFAULT_HTTPS_PORT,0));
     require(bool(conn),"Connect to update server");
     Http req(WinHttpOpenRequest(conn.get(),L"GET",path.c_str(),nullptr,WINHTTP_NO_REFERER,
-                                WINHTTP_DEFAULT_ACCEPT_TYPES,WINHTTP_FLAG_REFRESH));
+                                WINHTTP_DEFAULT_ACCEPT_TYPES,WINHTTP_FLAG_SECURE|WINHTTP_FLAG_REFRESH));
     require(bool(req),"Open update request");
-    DWORD policy=WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    DWORD policy=WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
     require(WinHttpSetOption(req.get(),WINHTTP_OPTION_REDIRECT_POLICY,&policy,sizeof(policy))!=0,"Redirect policy");
     require(WinHttpSendRequest(req.get(),WINHTTP_NO_ADDITIONAL_HEADERS,0,nullptr,0,0,0) &&
             WinHttpReceiveResponse(req.get(),nullptr),"Update server unavailable");
@@ -205,17 +197,18 @@ void finish(HANDLE parent) {
     DeleteFileW(backup.c_str());
 }
 }
-std::future<std::optional<Release>> checkAtStartup(const std::wstring& settings) {
-    return background([settings]()->std::optional<Release>{
-        Release r=manifest(fetch(host(settings),L"/stable/manifest",2048));
+std::future<std::optional<Release>> checkAtStartup() {
+    return background([]()->std::optional<Release>{
+        Release r=manifest(fetch(releasesPath+L"latest/download/manifest",2048));
         if(version(r.version)>version(SD_VERSION_STR)) return r;
         return {};
     });
 }
-std::future<fs::path> download(const std::wstring& settings,const Release& r) {
-    return background([settings,r] {
+std::future<fs::path> download(const Release& r) {
+    return background([r] {
         std::wstring hash(r.hash.begin(),r.hash.end());
-        Bytes body=fetch(host(settings),L"/stable/"+hash+L".exe",maxPackage);
+        std::wstring tag(r.version.begin(),r.version.end());
+        Bytes body=fetch(releasesPath+L"download/v"+tag+L"/SoundDivider.exe",maxPackage);
         require(digest(body)==unhex(r.hash,32),"Downloaded package hash mismatch");
         wchar_t local[MAX_PATH]{};
         require(SUCCEEDED(SHGetFolderPathW(nullptr,CSIDL_LOCAL_APPDATA,nullptr,0,local)),"Find update cache");

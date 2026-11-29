@@ -16,7 +16,6 @@ from sbom import build_inventory, sha
 HERE=Path(__file__).resolve().parent
 ROOT=HERE.parent
 STORE=ROOT/'updates'
-FEED='http://102laptop:48721'
 THREAD='1576397437533429761'
 SEMVER=re.compile(r'(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)',re.ASCII)
 
@@ -78,29 +77,29 @@ def stage(store,exe,version,digest,notesfile,github,buildinfo=None):
             raise ValueError('Stored SBOM does not match the executable')
     item={'name':'Sound Divider','version':version,'notes':notes,'download':link,
           'sha256':digest,'sbomSha256':sha(bom),'sbom':bom_link}
-    github.publish(version,body,{'SoundDivider.exe':binary,f'SoundDivider-{version}.cdx.json':bom},release)
+    signed=(store/(digest+'.manifest')).read_bytes()
+    github.publish(version,body,{'SoundDivider.exe':binary,f'SoundDivider-{version}.cdx.json':bom,
+                                 'manifest':signed},release)
     immutable(bom_path,bom)
     immutable(folder/'release.json',encode(item))
     return item
 
 
 def live_get(path):
-    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(FEED+path,timeout=15) as r: return r.read()
+    with urllib.request.urlopen(WEB+'/releases/'+path,timeout=45) as r: return r.read()
 
 
 def verify_live(store,version,get):
     folder=store/'releases'/version
     item=json.loads((folder/'release.json').read_bytes())
-    manifest=get('/stable/manifest')
+    manifest=get('latest/download/manifest')
     lines=manifest.decode('ascii').splitlines()
     if (manifest!=(store/'manifest').read_bytes() or len(lines)!=4 or
             lines[:3]!=['SoundDivider/windows-x64/stable',version,item['sha256']]):
-        raise RuntimeError('업데이트 서버의 활성 배포 목록이 일치하지 않습니다.')
-    for path,hash_value in [('/SoundDivider.exe',item['sha256']),('/stable/'+item['sha256']+'.exe',item['sha256']),
-                            (f'/releases/{version}/sbom.cdx.json',item['sbomSha256']),
-                            (f'/releases/{version}/release.json',sha(encode(item)))]:
-        if sha(get(path))!=hash_value: raise RuntimeError('운영 다운로드 검증 실패: '+path)
+        raise RuntimeError('GitHub 최신 릴리스의 공개 업데이트 목록이 일치하지 않습니다.')
+    for name,hash_value in [('SoundDivider.exe',item['sha256']),
+                            (f'SoundDivider-{version}.cdx.json',item['sbomSha256'])]:
+        if sha(get(f'download/v{version}/{name}'))!=hash_value: raise RuntimeError('운영 다운로드 검증 실패: '+name)
     return item
 
 
