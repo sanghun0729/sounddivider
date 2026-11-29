@@ -7,6 +7,7 @@
 #include "updater.h"
 #include "version.h"
 #include "channels.h"
+#include "startup.h"
 
 namespace {
 std::wstring settingsFile() {
@@ -27,6 +28,7 @@ struct Window {
     std::future<std::filesystem::path> driverSetup;
     std::future<DWORD> driverInstall;
     ULONGLONG detectUntil=0;
+    ULONGLONG autoMixUntil=0;
     std::optional<updates::Release> offered;
     HFONT titleFont=nullptr, sectionFont=nullptr;
     int preset=0;
@@ -38,6 +40,55 @@ struct Window {
         return SendDlgItemMessageW(w,id,msg,a,b);
     }
     void status(const wchar_t* message) { SetDlgItemTextW(w,19,message); }
+    void cancelAutoMixWait() {
+        autoMixUntil=0;
+        KillTimer(w,4);
+    }
+    void changeStartupOption(int id) {
+        bool checked=IsDlgButtonChecked(w,id)==BST_CHECKED;
+        bool saved=id==36 ? startup::setRegistered(checked) :
+            WritePrivateProfileStringW(L"Startup",L"AutoMix",checked? L"1":L"0",ini.c_str())!=FALSE;
+        if(!saved) {
+            CheckDlgButton(w,id,checked? BST_UNCHECKED:BST_CHECKED);
+            status(L"시작 설정을 저장하지 못했습니다. 사용자 폴더의 쓰기 권한을 확인하세요.");
+        } else if(id==37 && !checked) {
+            if(autoMixUntil) status(L"자동 믹싱 대기를 취소했습니다.");
+            cancelAutoMixWait();
+        }
+    }
+    void tryAutoMix() {
+        if(!autoMixUntil || detectUntil) return;
+        // Only route to the three saved endpoints. Bluetooth and USB devices may arrive after sign-in.
+        std::array<std::wstring,3> saved;
+        for(int i=0;i<3;++i) {
+            wchar_t value[512]{};
+            GetPrivateProfileStringW(L"Devices",keys[i],L"",value,512,ini.c_str());
+            if(!value[0]) {
+                cancelAutoMixWait();
+                status(L"자동 믹싱을 처음 사용하려면 세 장치를 선택하고 믹싱 시작을 한 번 누르세요.");
+                return;
+            }
+            saved[i]=value;
+        }
+        bool ready=false;
+        try {
+            refresh();
+            ready=true;
+            for(int i=0;i<3;++i) {
+                auto n=send(10+i,CB_GETCURSEL);
+                if(n<0 || options.at(static_cast<size_t>(n)).id!=saved[i]) ready=false;
+            }
+        } catch(const std::exception&) {
+            ready=false; // The Windows audio service can still be starting at sign-in.
+        }
+        if(ready) { cancelAutoMixWait(); start(); return; }
+        if(GetTickCount64()>=autoMixUntil) {
+            cancelAutoMixWait();
+            status(L"저장한 장치를 찾지 못했습니다. 연결 후 새로 고침하고 믹싱을 시작하세요.");
+            return;
+        }
+        status(L"자동 믹싱을 위해 저장한 오디오 장치의 연결을 기다리고 있습니다…");
+    }
     void checkForUpdate() {
         updateCheck=updates::checkAtStartup();
         SetTimer(w,2,220,nullptr);
@@ -254,12 +305,21 @@ struct Window {
             send(13+i,TBM_SETPOS,TRUE,std::clamp(saved,lo,hi));
         }
         send(15,TBM_SETTICFREQ,100);
-        sliders(); refresh();
+        sliders();
+        CheckDlgButton(w,36,startup::registered()? BST_CHECKED:BST_UNCHECKED);
+        bool automatic=GetPrivateProfileIntW(L"Startup",L"AutoMix",0,ini.c_str())!=0;
+        CheckDlgButton(w,37,automatic? BST_CHECKED:BST_UNCHECKED);
+        try { refresh(); }
+        catch(const std::exception&) { if(!automatic) throw; }
         if(GetPrivateProfileIntW(L"VirtualAudio",L"PendingNames",0,ini.c_str())) awaitChannels();
+        if(automatic) {
+            autoMixUntil=GetTickCount64()+60000;
+            SetTimer(w,4,1000,nullptr);
+        }
     }
     void running(bool on) {
         live=on;
-        RECT indicator=theme::units(w,14,328,18,332);
+        RECT indicator=theme::units(w,14,349,18,353);
         InvalidateRect(w,&indicator,FALSE);
         for (int id : {10,11,12,17}) EnableWindow(GetDlgItem(w,id),!on);
         EnableWindow(GetDlgItem(w,35),!on && !driverSetup.valid());
@@ -337,17 +397,19 @@ INT_PTR CALLBACK dialog(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             return TRUE;
         case WM_COMMAND:
             if(HIWORD(wp)==CBN_SELCHANGE || HIWORD(wp)==CBN_CLOSEUP) {
+                if(HIWORD(wp)==CBN_SELCHANGE) ui->cancelAutoMixWait();
                 InvalidateRect(reinterpret_cast<HWND>(lp),nullptr,FALSE);
                 return TRUE;
             }
             switch (LOWORD(wp)) {
-            case 16: if (ui->task.valid()) ui->finish(); else ui->start(); return TRUE;
+            case 16: ui->cancelAutoMixWait(); if (ui->task.valid()) ui->finish(); else ui->start(); return TRUE;
             case 17: ui->refresh(); return TRUE;
             case 30: ui->enableEq(!ui->control.eqOn.load()); return TRUE;
             case 31: ui->applyCurve(flat); return TRUE;
             case 32: ui->applyCurve(bass); return TRUE;
             case 33: ui->applyCurve(footsteps); return TRUE;
-            case 35: ui->setupChannels(); return TRUE;
+            case 35: ui->cancelAutoMixWait(); ui->setupChannels(); return TRUE;
+            case 36: case 37: ui->changeStartupOption(LOWORD(wp)); return TRUE;
             case IDCANCEL: ui->close(); return TRUE;
             } break;
         case WM_HSCROLL: ui->sliders(); return TRUE;
@@ -355,6 +417,7 @@ INT_PTR CALLBACK dialog(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_TIMER:
             if(wp==2) { ui->pollUpdate(); return TRUE; }
             if(wp==3) { ui->pollDriver(); return TRUE; }
+            if(wp==4) { ui->tryAutoMix(); return TRUE; }
             if (ui->task.valid() && ui->task.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
                 ui->finish();
             return TRUE;

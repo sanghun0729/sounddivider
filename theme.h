@@ -20,7 +20,7 @@ inline RECT units(HWND w, int x,int y,int right,int bottom) {
 }
 inline void backdrop(HWND w,HDC dc,bool live) {
     RECT client{}; GetClientRect(w,&client); box(dc,client,background,background);
-    for (RECT r : {units(w,12,48,352,218),units(w,359,48,564,218),units(w,12,225,564,316)})
+    for (RECT r : {units(w,12,48,352,218),units(w,359,48,564,218),units(w,12,225,564,337)})
         box(dc,r,panel,border,16);
     RECT logo=units(w,14,11,37,35);
     box(dc,logo,purple,purple,9);
@@ -30,12 +30,12 @@ inline void backdrop(HWND w,HDC dc,bool live) {
     }
     for(int y : {132,160,188}) box(dc,units(w,45,y,337,y+1),surface,surface);
     box(dc,units(w,374,153,550,154),surface,surface);
-    box(dc,units(w,14,328,18,332),live ? mint : rail,live ? mint : rail,5);
+    box(dc,units(w,14,349,18,353),live ? mint : rail,live ? mint : rail,5);
 }
 inline bool onCard(HWND w, HWND child) {
     RECT r{}; GetWindowRect(child,&r);
     POINT pt{r.left,r.top}; ScreenToClient(w,&pt);
-    RECT band=units(w,0,48,576,316);
+    RECT band=units(w,0,48,576,337);
     return pt.y>=band.top && pt.y<band.bottom;
 }
 inline void slider(HWND control,HDC dc) {
