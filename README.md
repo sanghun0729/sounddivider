@@ -36,6 +36,8 @@ v0.3.0부터 시작할 때 노트북의 서명된 배포 목록을 백그라운�
 
 프로젝트 경로는 `D:\Codex\SoundDivider`입니다. 이 노트북의 사용자 시작프로그램에 등록한 서버는 로그인 시 `pythonw.exe distribution\server.py`로 실행됩니다. 기본 설치 파일, 서명된 목록, 해시로 지정한 배포 파일만 제공합니다.
 
-1. `version.h`의 버전을 올린 후 `build.cmd test`로 검증합니다.
-2. 이 노트북에서 PowerShell로 `.\distribution\publish.ps1`을 실행합니다. 서명 키는 현재 사용자 Windows CNG 키 저장소에 있고, 공개 키만 소스에 포함됩니다. 배포 파일은 `updates\`에 보관하며 목록은 파일 복사가 끝난 뒤 교체합니다.
-3. 코드를 GitHub에 커밋·푸시하고 같은 버전 태그와 실행 파일을 GitHub Release에 게시합니다. 업데이트를 받는 클라이언트는 노트북 서버를 사용합니다.
+1. `version.h`의 버전을 올리고 `release-notes/<버전>.md`에 실제 사용자 변경 사항을 한국어 글머리표로 적습니다. GitHub 릴리스 초안에 이미 작성한 노트나 `-NotesFile`로 지정한 파일도 사용할 수 있습니다. `build.cmd test`로 검증한 코드를 `main`에 커밋·푸시합니다.
+2. 이 노트북에서 `.\distribution\publish.ps1`을 실행합니다. 검증한 커밋의 태그, GitHub Release, 실행 파일, CycloneDX 1.6 SBOM을 게시한 뒤 노트북의 서명된 배포 목록을 교체합니다. 사용자가 받는 두 경로의 파일 해시를 확인합니다. 노트북의 버전별 배포 정보와 SBOM은 `/releases/<버전>/release.json` 및 `/releases/<버전>/sbom.cdx.json`에서 받을 수 있습니다.
+3. 배포가 검증되면 JustBot이 스쿼드 놀이터 자료실의 기존 Sound Divider 스레드에 버전별 메시지 한 건을 추가합니다. 기존 v0.3.0은 SBOM만 소급 게시합니다. 로컬 빌드 및 별도 `-Store`로 실행하는 테스트는 공지를 보내지 않습니다.
+
+공지 실패 시 콘솔에 이유와 재시도 명령이 표시됩니다. `.\distribution\publish.ps1 -RetryNotice <버전>`은 기록된 정식 배포 노트만 사용합니다. 배포 이력·오류·Discord 메시지 ID는 서버에서 제공하지 않는 `updates/release-notices.sqlite3`에 보관합니다. `node distribution/discord-notice.cjs --check`는 지정한 게시글과 봇 권한을 읽기 전용으로 확인합니다.

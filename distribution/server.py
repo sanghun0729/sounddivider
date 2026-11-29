@@ -6,6 +6,7 @@ import shutil
 
 STORE = Path(__file__).resolve().parent.parent / "updates"
 PACKAGE = re.compile(r"/stable/([a-f0-9]{64})\.exe")
+RELEASE = re.compile(r"/releases/(\d+\.\d+\.\d+)/(release\.json|sbom\.cdx\.json)",re.ASCII)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -23,6 +24,9 @@ class Handler(BaseHTTPRequestHandler):
             elif match := PACKAGE.fullmatch(self.path):
                 path = STORE / (match[1] + ".exe")
                 content_type = "application/octet-stream"
+            elif match := RELEASE.fullmatch(self.path):
+                path = STORE / "releases" / match[1] / match[2]
+                content_type = "application/json"
             else:
                 self.send_error(404)
                 return

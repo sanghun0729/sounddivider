@@ -1,4 +1,5 @@
 /build/
 /updates/
+__pycache__/
 /.vs/
 *.user

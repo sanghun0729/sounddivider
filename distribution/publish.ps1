@@ -1,6 +1,16 @@
 param([string]$Executable = (Join-Path $PSScriptRoot '..\build\SoundDivider.exe'),
-      [string]$Store = (Join-Path $PSScriptRoot '..\updates'))
+      [string]$Store = (Join-Path $PSScriptRoot '..\updates'),
+      [string]$NotesFile,
+      [string]$RetryNotice)
 $ErrorActionPreference = 'Stop'
+$releaseTool = Join-Path $PSScriptRoot 'release.py'
+$official = [IO.Path]::GetFullPath($Store).TrimEnd('\') -ieq [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\updates')).TrimEnd('\')
+if ($RetryNotice) {
+    if (!$official) { throw 'Announcement retries require the official deployment store.' }
+    python $releaseTool retry $RetryNotice
+    if ($LASTEXITCODE) { throw 'Announcement-only retry failed. See the recorded error above.' }
+    return
+}
 $exe = Get-Item -LiteralPath $Executable
 $info = $exe.VersionInfo
 if ($info.ProductName -ne 'Sound Divider' -or $info.ProductVersion -notmatch '^\d+\.\d+\.\d+$') {
@@ -32,6 +42,12 @@ try {
         if ((Get-FileHash -LiteralPath $package).Hash -ne $hash) { throw 'Stored package hash mismatch.' }
         [IO.File]::Delete($temp)
     } else { [IO.File]::Move($temp,$package) }
+    if ($official) {
+        $stageArgs = @($releaseTool,'stage',$version,'--hash',$hash,'--buildinfo',[IO.Path]::ChangeExtension($exe.FullName,'.build.json'))
+        if ($NotesFile) { $stageArgs += @('--notes',(Get-Item -LiteralPath $NotesFile).FullName) }
+        python @stageArgs
+        if ($LASTEXITCODE) { throw 'Official release staging failed. Discord was not called.' }
+    }
     $payload = "SoundDivider/windows-x64/stable`n$version`n$hash`n"
     $signature = $signer.SignHash($sha.ComputeHash([Text.Encoding]::ASCII.GetBytes($payload)))
     $hex = [BitConverter]::ToString($signature).Replace('-', '').ToLowerInvariant()
@@ -39,6 +55,10 @@ try {
     if ([IO.File]::Exists($manifest)) { [IO.File]::Replace($temp,$manifest,[NullString]::Value) }
     else { [IO.File]::Move($temp,$manifest) }
     Write-Output "Published $version ($hash) to $storeDir"
+    if ($official) {
+        python $releaseTool complete $version
+        if ($LASTEXITCODE) { throw 'Post-publication verification or announcement failed. See the status above.' }
+    }
 } finally {
     if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) }
     $lock.Dispose()
