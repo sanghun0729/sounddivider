@@ -14,11 +14,15 @@
 #include "equalizer.h"
 
 using Microsoft::WRL::ComPtr;
+struct AudioError : std::runtime_error {
+    HRESULT code;
+    AudioError(HRESULT result, const char* message) : std::runtime_error(message), code(result) {}
+};
 inline void check(HRESULT result, const char* step) {
     if (FAILED(result)) {
         char message[192];
         sprintf_s(message, "%s (0x%08lX)", step, static_cast<unsigned long>(result));
-        throw std::runtime_error(message);
+        throw AudioError(result,message);
     }
 }
 struct ComScope {
@@ -146,9 +150,47 @@ public:
         return value;
     }
 };
+inline void playOutputTest(const std::wstring& id) {
+    Endpoint out(id,false,0);
+    unsigned frame=0, total=out.sampleRate/2;
+    out.start();
+    const auto deadline=GetTickCount64()+2500;
+    while(frame<total) {
+        if(GetTickCount64()>=deadline) throw std::runtime_error("Output test timed out");
+        if(WaitForSingleObject(out.ready,100)!=WAIT_OBJECT_0) continue;
+        out.write([&](float* p,unsigned count) {
+            for(unsigned i=0;i<count;++i) {
+                float sample=0;
+                if(frame<total) {
+                    // Fade in and out over 10 ms. Play independently of channel EQ and gains.
+                    float envelope=std::min(1.f,std::min(frame,total-1-frame)*100.f/out.sampleRate);
+                    sample=static_cast<float>(0.08*envelope*std::sin(6.283185307179586*440*frame/out.sampleRate));
+                    ++frame;
+                }
+                *p++=sample; *p++=sample;
+            }
+        });
+    }
+    UINT32 pending=0;
+    do {
+        check(out.client->GetCurrentPadding(&pending),"Drain output test");
+        if(pending) Sleep(5);
+    } while(pending && GetTickCount64()<deadline);
+    if(pending) throw std::runtime_error("Output test did not drain");
+}
+inline float peakOf(Stereo s) { return std::max(std::abs(s.left),std::abs(s.right)); }
+struct PeakMeter {
+    std::atomic<float> value{0};
+    void observe(float peak) {
+        float previous=value.load(std::memory_order_relaxed);
+        while(previous<peak && !value.compare_exchange_weak(previous,peak,std::memory_order_relaxed)) {}
+    }
+    float take() { return value.exchange(0,std::memory_order_relaxed); }
+};
 struct Controls {
+    std::array<PeakMeter,3> peaks;
     std::atomic<int> game{100}, chat{100}, balance{0};
-    std::atomic<bool> stop{false};
+    std::atomic<bool> stop{false}, started{false};
     std::array<std::atomic<int>,bandHz.size()> bands{};
     std::atomic<bool> eqOn{true};
     Controls() { for (auto& band : bands) band.store(0); }
@@ -161,6 +203,7 @@ inline void mix(const std::array<std::wstring,3>& ids, Controls& control) {
     Channel g(output.sampleRate), c(output.sampleRate);
     Equalizer eq;
     game.start(); chat.start(); output.start();
+    control.started=true;
     while (!control.stop.load()) {
         if (WaitForSingleObject(output.ready, 250) == WAIT_FAILED)
             throw std::runtime_error("Output event failed");
@@ -174,11 +217,18 @@ inline void mix(const std::array<std::wstring,3>& ids, Controls& control) {
             for (size_t i=0;i<curve.size();++i) curve[i]=control.bands[i].load();
         eq.configure(curve,output.sampleRate);
         output.write([&](float* p, unsigned n){
+            std::array<float,3> peaks{};
             for (unsigned i = 0; i < n; ++i) {
-                Stereo a = eq.process(g.pop()), b = c.pop();
-                *p++ = std::clamp(a.left * gameGain + b.left * chatGain, -1.f, 1.f);
-                *p++ = std::clamp(a.right * gameGain + b.right * chatGain, -1.f, 1.f);
+                Stereo gameSample=g.pop(), b=c.pop();
+                peaks[0]=std::max(peaks[0],peakOf(gameSample));
+                peaks[1]=std::max(peaks[1],peakOf(b));
+                Stereo a=eq.process(gameSample);
+                Stereo sum{a.left*gameGain+b.left*chatGain,a.right*gameGain+b.right*chatGain};
+                peaks[2]=std::max(peaks[2],peakOf(sum));
+                *p++ = std::clamp(sum.left,-1.f,1.f);
+                *p++ = std::clamp(sum.right,-1.f,1.f);
             }
+            for(size_t i=0;i<peaks.size();++i) control.peaks[i].observe(peaks[i]);
         });
     }
 }

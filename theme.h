@@ -7,7 +7,7 @@
 namespace theme {
 constexpr COLORREF background=RGB(19,21,29), panel=RGB(31,34,46), surface=RGB(43,47,63),
     border=RGB(59,64,81), rail=RGB(70,75,95), text=RGB(241,242,248), muted=RGB(175,180,200),
-    purple=RGB(190,167,255), mint=RGB(116,223,202);
+    purple=RGB(190,167,255), mint=RGB(116,223,202), warning=RGB(255,146,118);
 inline void box(HDC dc, RECT r, COLORREF fill, COLORREF outline, int radius=0) {
     HGDIOBJ b=SelectObject(dc,GetStockObject(DC_BRUSH)), p=SelectObject(dc,GetStockObject(DC_PEN));
     SetDCBrushColor(dc,fill); SetDCPenColor(dc,outline);
@@ -29,7 +29,7 @@ inline void backdrop(HWND w,HDC dc,bool live) {
         box(dc,units(w,x,23-h,x+2,23+h),background,background,2);
     }
     for(int y : {132,160,188}) box(dc,units(w,45,y,337,y+1),surface,surface);
-    box(dc,units(w,374,153,550,154),surface,surface);
+    box(dc,units(w,374,146,550,147),surface,surface);
     box(dc,units(w,14,349,18,353),live ? mint : rail,live ? mint : rail,5);
 }
 inline bool onCard(HWND w, HWND child) {
@@ -110,6 +110,15 @@ inline LRESULT CALLBACK comboProc(HWND w,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR,D
        msg==WM_KEYUP || msg==CB_SHOWDROPDOWN || msg==WM_LBUTTONUP)
         InvalidateRect(w,nullptr,FALSE);
     return result;
+}
+inline void meter(const DRAWITEMSTRUCT& d,int percent,bool clipped) {
+    RECT r=d.rcItem;
+    box(d.hDC,r,rail,rail,3);
+    if(percent>0) {
+        r.right=r.left+MulDiv(r.right-r.left,percent,100);
+        COLORREF color=clipped? warning : d.CtlID==40? purple : d.CtlID==41? mint : text;
+        box(d.hDC,r,color,color,3);
+    }
 }
 inline void item(const DRAWITEMSTRUCT& d, int preset,bool enabledEq,bool running) {
     HDC dc=d.hDC; RECT r=d.rcItem;

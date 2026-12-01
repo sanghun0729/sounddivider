@@ -9,12 +9,12 @@ constexpr double tau = 6.283185307179586;
 const double frequencies[] = {937.5, 1500.0};
 struct Tone {
     Endpoint out;
-    double phase = 0, step;
+    double phase = 0, step, amplitude = 0.09;
     Tone(const std::wstring& id,double frequency) : out(id,false),step(tau*frequency/rate) { out.start(); }
     void pump() {
         out.write([&](float* p,unsigned n){
             for (unsigned i=0; i<n; ++i) {
-                float v = static_cast<float>(0.09*std::sin(phase));
+                float v = static_cast<float>(amplitude*std::sin(phase));
                 *p++=v; *p++=v;
                 phase += step; if (phase >= tau) phase -= tau;
             }
@@ -56,6 +56,7 @@ void verify() {
             gains.bands[5]=(i>=4 ? -12 : 0);
             gains.bands[6]=(i>=4 ? -12 : 0);
             gains.eqOn=(i<5);
+            for(auto& m:gains.peaks) m.take();
             std::vector<float> samples;
             auto start=GetTickCount64();
             while (GetTickCount64()-start<1150) {
@@ -67,6 +68,8 @@ void verify() {
                 });
                 Sleep(2);
             }
+            if(gains.peaks[0].take()<.02f || gains.peaks[1].take()<.02f || gains.peaks[2].take()>1.f)
+                throw std::runtime_error("Input peaks must survive mute and balance. Quiet output must not clip.");
             double g=strength(samples,frequencies[0]), c=strength(samples,frequencies[1]);
             printf("Mode %d: game %.4f, chat %.4f (%zu frames)\n",i,g,c,samples.size());
             static double baseline[2];
@@ -77,8 +80,44 @@ void verify() {
             if (std::abs(g/baseline[0]-expectedG)>.12 || std::abs(c/baseline[1]-expectedC)>.12)
                 throw std::runtime_error("Channel leakage or unexpected gain");
         }
+        gains.game=200; gains.chat=0; game.amplitude=.85;
+        gains.peaks[2].take();
+        auto start=GetTickCount64();
+        while(GetTickCount64()-start<650) { game.pump(); Sleep(2); }
+        if(gains.peaks[2].take()<=1.f) throw std::runtime_error("Missed pre-clamp output overload");
     } catch (...) { gains.stop=true; if (worker.valid()) worker.get(); throw; }
     gains.stop=true; worker.get();
+    puts("Pre-fader input peaks, quiet output and 200% clipping PASS");
+
+    Endpoint gameMonitor(ids[0],true), chatMonitor(ids[1],true);
+    gameMonitor.start(); chatMonitor.start();
+    monitor.drain([](const float*,unsigned){});
+    auto test=std::async(std::launch::async,[&]{ ComScope com; playOutputTest(ids[2]); });
+    std::array<std::vector<float>,3> recording;
+    auto start=GetTickCount64();
+    while(GetTickCount64()-start<900) {
+        size_t index=0;
+        for(auto* input : {&gameMonitor,&chatMonitor,&monitor}) {
+            input->drain([&](const float* p,unsigned n) {
+                for(unsigned i=0;i<n;++i) recording[index].push_back(p? p[2*i] : 0);
+            });
+            ++index;
+        }
+        Sleep(3);
+    }
+    test.get();
+    // Silent loopback streams can return no packets at all.
+    for(int i=0;i<2;++i)
+        if(recording[i].size()>=512 && strength(recording[i],440)>.012)
+            throw std::runtime_error("Test tone leaked into an input");
+    auto& rendered=recording[2];
+    bool found=false;
+    for(size_t i=0;i+4096<=rendered.size();i+=4096) {
+        std::vector<float> block(rendered.begin()+i,rendered.begin()+i+4096);
+        if(strength(block,440)>.025) found=true;
+    }
+    if(!found) throw std::runtime_error("Missing test tone on selected output");
+    puts("Output-only 440 Hz tone, mixer stopped PASS");
 }
 void verifyBands() {
     for(unsigned hz : {44100u,48000u,96000u}) {
