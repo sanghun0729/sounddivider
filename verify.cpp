@@ -35,7 +35,87 @@ double strength(const std::vector<float>& samples,double hz) {
     std::sort(readings.begin(),readings.end());
     return readings[readings.size()/2];
 }
-void verify() {
+// Compare the WASAPI timestamps of the same pulse at both loopback endpoints.
+struct PulseTimes {
+    std::vector<double> ms, observed;
+    // Match the opposite-polarity 1 kHz probe over two cycles, ignoring unrelated audio peaks.
+    std::array<double,96> cosine{},sine{};
+    unsigned position=0;
+    double real=0,imaginary=0;
+    bool detect(float left,float right) {
+        double sample=(left-right)*.5;
+        double angle=tau*1000*position/rate;
+        real-=cosine[position];
+        imaginary-=sine[position];
+        cosine[position]=sample*std::cos(angle);
+        sine[position]=sample*std::sin(angle);
+        real+=cosine[position];
+        imaginary+=sine[position];
+        position=(position+1)%96;
+        return real*real+imaginary*imaginary>4;
+    }
+    void collect(Endpoint& input) {
+        for(;;) {
+            BYTE* data=nullptr;
+            UINT32 count=0;
+            DWORD flags=0;
+            UINT64 time=0;
+            HRESULT hr=input.capture->GetBuffer(&data,&count,&flags,nullptr,&time);
+            if(hr==AUDCLNT_S_BUFFER_EMPTY) return;
+            check(hr,"Read latency probe");
+            if(!(flags&(AUDCLNT_BUFFERFLAGS_SILENT|AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR))) {
+                auto samples=reinterpret_cast<const float*>(data);
+                for(unsigned i=0;i<count;++i) {
+                    if(!detect(samples[2*i],samples[2*i+1])) continue;
+                    double timestamp=time/10000.0+i*1000.0/rate;
+                    if(ms.empty() || timestamp-ms.back()>100) {
+                        ms.push_back(timestamp);
+                        auto now=std::chrono::steady_clock::now().time_since_epoch();
+                        observed.push_back(std::chrono::duration<double,std::milli>(now).count());
+                    }
+                }
+            }
+            check(input.capture->ReleaseBuffer(count),"Release latency probe");
+        }
+    }
+};
+void measureDelay(const std::array<std::wstring,3>& ids) {
+    Endpoint source(ids[0],false), input(ids[0],true), output(ids[2],true);
+    Controls controls;
+    PulseTimes in,out;
+    input.start(); output.start(); source.start();
+    auto worker=std::async(std::launch::async,[&]{ ComScope com; mix(ids,controls); });
+    unsigned frame=0;
+    auto start=GetTickCount64();
+    try {
+        while(frame<rate*6 && GetTickCount64()-start<10000) {
+            source.write([&](float* samples,unsigned count){
+                for(unsigned i=0;i<count;++i,++frame) {
+                    unsigned phase=frame%(rate/5);
+                    float value=frame>=rate/2 && frame<rate*9/2 && phase<rate/25
+                        ? static_cast<float>(.1*std::sin(tau*1000*phase/rate)) : 0.f;
+                    *samples++=value; *samples++=-value;
+                }
+            });
+            in.collect(input); out.collect(output);
+            Sleep(2);
+        }
+    } catch(...) { controls.stop=true; worker.wait(); throw; }
+    controls.stop=true; worker.get();
+    if(in.ms.size()!=20 || out.ms.size()!=20)
+        throw std::runtime_error("Unexpected pulse counts: input "+std::to_string(in.ms.size())+
+                                 ", output "+std::to_string(out.ms.size()));
+    std::vector<double> delays;
+    for(size_t i=0;i<in.ms.size();++i) delays.push_back(out.ms[i]-in.ms[i]);
+    std::vector<double> arrivals;
+    for(size_t i=0;i<in.observed.size();++i) arrivals.push_back(out.observed[i]-in.observed[i]);
+    std::sort(arrivals.begin(),arrivals.end());
+    printf("Observed packet arrival median %.2f ms\n",(arrivals[9]+arrivals[10])/2);
+    std::sort(delays.begin(),delays.end());
+    printf("Loopback 20/20 pulses: median %.2f ms, min %.2f ms, max %.2f ms\n",
+        (delays[9]+delays[10])/2,delays.front(),delays.back());
+}
+void verify(bool latencyOnly) {
     auto available = devices();
     std::array<std::wstring,3> ids;
     const wchar_t* names[] = {L"Voicemeeter Input",L"Voicemeeter AUX Input",L"Voicemeeter VAIO3 Input"};
@@ -43,6 +123,7 @@ void verify() {
         for (auto& d : available) if ((i<2 && channels::role(d)==i) || d.name.find(names[i])==0) { ids[i]=d.id; break; }
         if (ids[i].empty()) throw std::runtime_error("Test requires three Voicemeeter virtual playback endpoints");
     }
+    if(latencyOnly) { measureDelay(ids); return; }
     Tone game(ids[0],frequencies[0]),chat(ids[1],frequencies[1]);
     Endpoint monitor(ids[2],true); monitor.start();
     Controls gains;
@@ -169,7 +250,7 @@ void verifyBands() {
 }
 int main(int argc,char** argv) {
     try { verifyBands(); if (argc==2 && std::string(argv[1])=="--dsp") return 0;
-          ComScope com; verify(); puts("PASS"); }
+          ComScope com; verify(argc==2 && std::string(argv[1])=="--latency"); puts("PASS"); }
     catch(const std::exception& e){ fprintf(stderr,"%s\n",e.what()); return 1; }
     return 0;
 }

@@ -9,6 +9,7 @@
 #include "version.h"
 #include "channels.h"
 #include "startup.h"
+#include "tray.h"
 
 namespace {
 std::wstring settingsFile() {
@@ -40,11 +41,15 @@ struct Window {
     bool clipShown=false;
     std::optional<updates::Release> offered;
     HFONT titleFont=nullptr, sectionFont=nullptr;
-    int preset=0;
+    int preset=0, guide=0;
+    unsigned displayedBuffer=0;
+    bool trayEnabled=false, explainedTray=false;
+    std::vector<HWND> eqControls;
     bool live=false, starting=false;
     const wchar_t* keys[3] = {L"Game", L"Chat", L"Output"};
     explicit Window(HWND hwnd) : w(hwnd) {}
     ~Window() {
+        tray::remove(w);
         control.stop=true;
         if(task.valid()) task.wait();
         if(deviceSource && deviceEvents) deviceSource->UnregisterEndpointNotificationCallback(deviceEvents.Get());
@@ -54,6 +59,68 @@ struct Window {
         return SendDlgItemMessageW(w,id,msg,a,b);
     }
     void status(const wchar_t* message) { SetDlgItemTextW(w,19,message); }
+    void setTray(bool enabled) {
+        trayEnabled=enabled && tray::add(w);
+        if(!trayEnabled) {
+            tray::remove(w);
+            if(!IsWindowVisible(w) && initialized) tray::show(w);
+            if(enabled) status(L"트레이 아이콘을 등록하지 못했습니다. 창을 열어 두세요.");
+        }
+        CheckDlgButton(w,39,trayEnabled? BST_CHECKED : BST_UNCHECKED);
+    }
+    void dismiss() {
+        if(!trayEnabled) { close(); return; }
+        if(!tray::add(w)) { setTray(false); status(L"트레이를 사용할 수 없습니다. 다시 닫으면 종료합니다."); return; }
+        saveSettings();
+        ShowWindow(w,SW_HIDE);
+        if(!explainedTray) { tray::explain(w); explainedTray=true; }
+    }
+    void showGuide(int step,bool remember=true) {
+        guide=step;
+        if(remember && !WritePrivateProfileStringW(L"Guide",L"Step",std::to_wstring(step).c_str(),ini.c_str()))
+            status(L"설정 안내 진행 상태를 저장하지 못했습니다.");
+        for(HWND child:eqControls) ShowWindow(child,step? SW_HIDE : SW_SHOWNA);
+        ShowWindow(GetDlgItem(w,35),step==1? SW_HIDE : SW_SHOWNA);
+        ShowWindow(GetDlgItem(w,38),step==3? SW_HIDE : SW_SHOWNA);
+        for(int id=110;id<=115;++id) ShowWindow(GetDlgItem(w,id),step? SW_SHOWNA : SW_HIDE);
+        SetDlgItemTextW(w,44,step? L"안내 닫기" : L"설정 안내");
+        InvalidateRect(w,nullptr,TRUE);
+        if(!step) return;
+        SetDlgItemTextW(w,110,(L"처음 설정    "+std::to_wstring(step)+L" / 3").c_str());
+        EnableWindow(GetDlgItem(w,114),step>1);
+        if(step==1) {
+            SetDlgItemTextW(w,111,L"게임과 채팅에 쓸 장치를 고르세요");
+            SetDlgItemTextW(w,112,L"아래 게임 출력과 채팅 출력에 서로 다른 가상 장치를 선택하세요.\r\n\r\n가상 장치가 없다면 설치 버튼을 누르세요. 관리자 승인이 필요하며 재부팅 후 앱을 다시 열어야 할 수 있습니다.");
+            SetDlgItemTextW(w,113,L"가상 오디오 설치");
+        } else if(step==2) {
+            SetDlgItemTextW(w,111,L"게임과 Discord의 출력을 나누세요");
+            SetDlgItemTextW(w,112,L"게임 또는 Windows 기본 출력을 아래 ‘게임 출력’과 같은 장치로 지정하세요.\r\n\r\nDiscord의 사용자 설정 → 음성 및 비디오 → 출력 장치에서 아래 ‘채팅 출력’과 같은 장치를 고르세요.");
+            SetDlgItemTextW(w,113,L"Windows 소리 설정");
+        } else {
+            SetDlgItemTextW(w,111,L"실제로 들을 이어폰이나 스피커를 고르세요");
+            SetDlgItemTextW(w,112,L"아래 ‘출력 장치’를 고르고 테스트음을 들어 보세요. 믹싱을 시작하면 오른쪽에서 게임과 채팅 입력을 확인할 수 있습니다.\r\n\r\n로그인 후에도 자동으로 들으려면 아래 시작 옵션 두 개를 모두 켜세요.");
+            SetDlgItemTextW(w,113,L"출력 테스트음");
+        }
+        SetDlgItemTextW(w,115,step<3? L"다음" : live && !starting? L"완료" : L"믹싱 시작");
+        EnableWindow(GetDlgItem(w,113),step==1? !live && !installing : step==2 || !tone.valid());
+        EnableWindow(GetDlgItem(w,115),!installing && !starting);
+    }
+    void guideNext() {
+        if(!guide || installing || starting) return;
+        if(guide==1) {
+            auto game=send(10,CB_GETCURSEL),chat=send(11,CB_GETCURSEL);
+            if(game<0 || chat<0 || game==chat) {
+                status(L"게임과 채팅에 사용할 서로 다른 장치를 선택하세요.");
+                return;
+            }
+        }
+        if(guide<3) showGuide(guide+1);
+        else if(live) showGuide(0);
+        else {
+            cancelAutoMixWait();
+            start();
+        }
+    }
     void settingsChanged() {
         if(!initialized) return;
         settingsDirty=true;
@@ -177,6 +244,7 @@ struct Window {
                  L" 버전이 있습니다. 지금 업데이트할까요?\n\n현재 버전 "+
                  std::wstring(current.begin(),current.end())+
                  L"\n업데이트하면 믹싱을 잠시 멈추고 새 버전으로 다시 시작합니다.";
+            if(!IsWindowVisible(w)) tray::show(w);
             if(MessageBoxW(w,prompt.c_str(),L"Sound Divider 업데이트",MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)!=IDYES)
                 return;
             status(L"업데이트를 다운로드하고 서명을 확인하는 중입니다…");
@@ -251,6 +319,7 @@ struct Window {
     }
     void setupBusy(bool busy) {
         installing=busy;
+        if(guide) showGuide(guide,false);
         for(int id : {16,17,35}) EnableWindow(GetDlgItem(w,id),!busy);
     }
     void awaitChannels() {
@@ -412,6 +481,18 @@ struct Window {
             deviceEvents=Microsoft::WRL::Make<DeviceEvents>(w);
             if(deviceEvents) deviceSource->RegisterEndpointNotificationCallback(deviceEvents.Get());
         } catch(const AudioError&) {}
+        send(111,WM_SETFONT,reinterpret_cast<WPARAM>(sectionFont),TRUE);
+        // The EQ group includes unnamed frequency labels between the two section headings.
+        for(HWND child=GetDlgItem(w,102); child && child!=GetDlgItem(w,103); child=GetWindow(child,GW_HWNDNEXT))
+            eqControls.push_back(child);
+        HICON icon=LoadIconW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(201));
+        SendMessageW(w,WM_SETICON,ICON_SMALL,reinterpret_cast<LPARAM>(icon));
+        SendMessageW(w,WM_SETICON,ICON_BIG,reinterpret_cast<LPARAM>(icon));
+        setTray(GetPrivateProfileIntW(L"Window",L"Tray",1,ini.c_str())!=0);
+        wchar_t savedOutput[512]{};
+        GetPrivateProfileStringW(L"Devices",L"Output",L"",savedOutput,512,ini.c_str());
+        int step=static_cast<int>(GetPrivateProfileIntW(L"Guide",L"Step",savedOutput[0]? 0 : 1,ini.c_str()));
+        if(step>=1 && step<=3) showGuide(step,false);
         initialized=true;
         resumeAfterSetup=automatic && installing;
         if(automatic && !installing) loadAutoMix();
@@ -431,6 +512,8 @@ struct Window {
     }
     void running(bool on) {
         live=on;
+        if(!on) starting=false;
+        if(guide) showGuide(guide,false);
         RECT indicator=theme::units(w,14,349,18,353);
         InvalidateRect(w,&indicator,FALSE);
         for (int id : {10,11,12,17}) EnableWindow(GetDlgItem(w,id),!on);
@@ -453,6 +536,7 @@ struct Window {
     void launch() {
         control.stop = false;
         control.started=false;
+        control.bufferedMs=0;
         starting=true;
         task = std::async(std::launch::async,[this,ids=route] { ComScope com; mix(ids,control); });
         running(true); status(L"오디오 장치를 여는 중입니다…");
@@ -461,11 +545,17 @@ struct Window {
     void confirmRoute() {
         if(!starting || !control.started.load()) return;
         starting=false;
+        if(guide && live) showGuide(guide,false);
         if(!saveRoute(route)) status(L"장치 설정을 저장하지 못했습니다. 사용자 폴더 권한을 확인하세요.");
         else if(live) status(L"믹싱 중 · 게임과 채팅 볼륨을 조절하세요.");
     }
     void updateMeters() {
         confirmRoute();
+        unsigned buffered=live? control.bufferedMs.load() : 0;
+        if(buffered!=displayedBuffer) {
+            displayedBuffer=buffered;
+            SetDlgItemTextW(w,45,buffered? (L"출력 버퍼 약 "+std::to_wstring(buffered)+L" ms").c_str() : L"");
+        }
         for(size_t i=0;i<meterWidths.size();++i) {
             float peak=control.peaks[i].take();
             if(i==2 && live && peak>1.f) clipUntil=GetTickCount64()+1200;
@@ -488,6 +578,10 @@ struct Window {
         int n=static_cast<int>(send(12,CB_GETCURSEL));
         if(n<0) { status(L"테스트할 출력 장치를 먼저 선택하세요."); return; }
         tone=std::async(std::launch::async,[id=options.at(n).id]{ ComScope com; playOutputTest(id); });
+        if(guide==3) {
+            EnableWindow(GetDlgItem(w,113),FALSE);
+            SetDlgItemTextW(w,113,L"재생 중…");
+        }
         EnableWindow(GetDlgItem(w,38),FALSE);
         SetDlgItemTextW(w,38,L"재생 중…");
         SetTimer(w,5,100,nullptr);
@@ -496,6 +590,10 @@ struct Window {
         if(!tone.valid() || tone.wait_for(std::chrono::seconds(0))!=std::future_status::ready) return;
         KillTimer(w,5);
         SetDlgItemTextW(w,38,L"출력 테스트음");
+        if(guide==3) {
+            EnableWindow(GetDlgItem(w,113),TRUE);
+            SetDlgItemTextW(w,113,L"출력 테스트음");
+        }
         EnableWindow(GetDlgItem(w,38),TRUE);
         try { tone.get(); }
         catch(const std::exception&) { status(L"테스트음을 재생할 수 없습니다. 선택한 출력 장치의 연결을 확인하세요."); }
@@ -503,8 +601,11 @@ struct Window {
     void finish(bool workerEnded=false) {
         if (!task.valid()) return;
         control.stop = true;
-        KillTimer(w,1); running(false);
+        KillTimer(w,1);
         clipUntil=0;
+        task.wait();
+        confirmRoute();
+        running(false);
         try { task.get(); status(L"믹싱을 중지했습니다."); }
         catch (const AudioError& error) {
             if(workerEnded) {
@@ -542,13 +643,19 @@ INT_PTR CALLBACK dialog(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             return TRUE;
         }
         if (!ui) return FALSE;
+        if(msg==tray::taskbarCreated && ui->trayEnabled) { ui->setTray(true); return TRUE; }
         switch (msg) {
+        case tray::callback:
+            if(!IsWindowEnabled(w)) return TRUE;
+            if(lp==WM_LBUTTONUP || lp==WM_LBUTTONDBLCLK || lp==NIN_KEYSELECT) tray::show(w);
+            if(lp==WM_RBUTTONUP) tray::menu(w,ui->live,ui->waiting,ui->installing);
+            return TRUE;
         case DeviceEvents::message: ui->devicesChanged(); return TRUE;
-        case WM_ERASEBKGND: theme::backdrop(w,reinterpret_cast<HDC>(wp),ui->live); return TRUE;
+        case WM_ERASEBKGND: theme::backdrop(w,reinterpret_cast<HDC>(wp),ui->live,ui->guide!=0); return TRUE;
         case WM_PAINT: {
-            PAINTSTRUCT ps{}; HDC dc=BeginPaint(w,&ps); theme::backdrop(w,dc,ui->live); EndPaint(w,&ps); return TRUE;
+            PAINTSTRUCT ps{}; HDC dc=BeginPaint(w,&ps); theme::backdrop(w,dc,ui->live,ui->guide!=0); EndPaint(w,&ps); return TRUE;
         }
-        case WM_PRINTCLIENT: theme::backdrop(w,reinterpret_cast<HDC>(wp),ui->live); return TRUE;
+        case WM_PRINTCLIENT: theme::backdrop(w,reinterpret_cast<HDC>(wp),ui->live,ui->guide!=0); return TRUE;
         case WM_CTLCOLORSTATIC: case WM_CTLCOLORLISTBOX: {
             HDC dc=reinterpret_cast<HDC>(wp); HWND child=reinterpret_cast<HWND>(lp);
             int id=GetDlgCtrlID(child);
@@ -577,11 +684,30 @@ INT_PTR CALLBACK dialog(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 return TRUE;
             }
             switch (LOWORD(wp)) {
+            case 39:
+                ui->setTray(IsDlgButtonChecked(w,39)==BST_CHECKED);
+                if(!WritePrivateProfileStringW(L"Window",L"Tray",ui->trayEnabled? L"1":L"0",ui->ini.c_str()))
+                    ui->status(L"트레이 설정을 저장하지 못했습니다.");
+                return TRUE;
+            case 44: ui->showGuide(ui->guide? 0 : 1); return TRUE;
+            case 113:
+                if(ui->guide==1) SendMessageW(w,WM_COMMAND,35,0);
+                if(ui->guide==2 && reinterpret_cast<INT_PTR>(ShellExecuteW(w,L"open",L"ms-settings:sound",nullptr,nullptr,SW_SHOWNORMAL))<=32)
+                    ui->status(L"Windows 설정에서 시스템 → 소리를 열어 주세요.");
+                if(ui->guide==3) ui->testOutput();
+                return TRUE;
+            case 114: if(ui->guide>1) ui->showGuide(ui->guide-1); return TRUE;
+            case 115: ui->guideNext(); return TRUE;
+            case 109: ui->close(); return TRUE;
             case 16:
+                if(ui->installing || ui->setupPrompt) return TRUE;
                 if(ui->waiting) {
                     ui->cancelAutoMixWait(); ui->status(L"자동 연결 대기를 취소했습니다.");
                 } else if(ui->task.valid()) ui->finish();
-                else ui->start();
+                else {
+                    ui->start();
+                    if(!ui->live && !IsWindowVisible(w)) tray::show(w);
+                }
                 return TRUE;
             case 38: ui->testOutput(); return TRUE;
             case 17: if(ui->waiting) ui->tryAutoMix(); else ui->refresh(); return TRUE;
@@ -597,7 +723,7 @@ INT_PTR CALLBACK dialog(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 if(!ui->live && !ui->installing) ui->setupChannels();
                 return TRUE;
             case 36: case 37: ui->changeStartupOption(LOWORD(wp)); return TRUE;
-            case IDCANCEL: ui->close(); return TRUE;
+            case IDCANCEL: ui->dismiss(); return TRUE;
             } break;
         case WM_HSCROLL: ui->sliders(); return TRUE;
         case WM_VSCROLL: ui->readCurve(); return TRUE;
@@ -616,7 +742,7 @@ INT_PTR CALLBACK dialog(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_QUERYENDSESSION:
             ui->saveSettings();
             return FALSE; // Let the default dialog procedure approve logoff.
-        case WM_CLOSE: ui->close(); return TRUE;
+        case WM_CLOSE: ui->dismiss(); return TRUE;
         case WM_NCDESTROY: SetWindowLongPtrW(w,DWLP_USER,0); delete ui; break;
         }
     } catch (const std::exception& error) { MessageBoxA(w,error.what(),"Sound Divider",MB_ICONERROR); }
@@ -629,7 +755,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR arguments,int) {
     if (single && GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND existing = FindWindowW(L"#32770",L"Sound Divider");
         if (!existing) existing=FindWindowW(L"#32770",L"Buds Mixer");
-        if (existing) { ShowWindow(existing,SW_RESTORE); SetForegroundWindow(existing); }
+        if (existing) tray::show(existing);
         CloseHandle(single); return 0;
     }
     int code = 0;

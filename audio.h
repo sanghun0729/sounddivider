@@ -69,7 +69,9 @@ struct Endpoint {
     ComPtr<IAudioClient> client;
     ComPtr<IAudioCaptureClient> capture;
     ComPtr<IAudioRenderClient> render;
-    UINT32 capacity = 0;
+    UINT32 capacity = 0, targetFrames = 0, periodFrames = 0;
+    unsigned emptyWrites = 0;
+    ULONGLONG windowStart = 0;
     unsigned sampleRate = rate;
     HANDLE ready = nullptr;
     Endpoint(const Endpoint&) = delete;
@@ -119,15 +121,39 @@ struct Endpoint {
             check(capture->ReleaseBuffer(frames), "Release input");
         }
     }
-    template<class Fill> void write(Fill fill) {
+    void tunePlayback() {
+        REFERENCE_TIME period=0;
+        if(SUCCEEDED(client->GetDevicePeriod(&period,nullptr)) && period>0) {
+            periodFrames=static_cast<UINT32>((period*sampleRate+9999999)/10000000);
+            targetFrames=std::min(capacity,2*periodFrames);
+        }
+    }
+    template<class Fill> UINT32 write(Fill fill) {
         UINT32 padding = 0;
         check(client->GetCurrentPadding(&padding), "Playback status");
-        UINT32 frames = capacity - padding;
-        if (!frames) return;
+        // Keep one engine period of headroom. Increase it if scheduling repeatedly drains the buffer.
+        if(targetFrames) {
+            auto now=GetTickCount64();
+            if(now-windowStart>=30000) {
+                if(windowStart && !emptyWrites && targetFrames>2*periodFrames)
+                    targetFrames=std::max(2*periodFrames,targetFrames-periodFrames);
+                windowStart=now;
+                emptyWrites=0;
+            }
+            if(!padding && ++emptyWrites>=4) {
+                targetFrames=std::min(capacity,targetFrames+periodFrames);
+                emptyWrites=0;
+                windowStart=now;
+            }
+        }
+        UINT32 target=targetFrames ? targetFrames : capacity;
+        if(padding>=target) return padding;
+        UINT32 frames=target-padding;
         BYTE* data = nullptr;
         check(render->GetBuffer(frames, &data), "Write output");
         fill(reinterpret_cast<float*>(data), frames);
         check(render->ReleaseBuffer(frames, 0), "Release output");
+        return padding+frames;
     }
 };
 // Independent device clocks may drift. Bound queued audio instead of accumulating latency.
@@ -212,6 +238,7 @@ public:
 };
 struct Controls {
     std::array<PeakMeter,3> peaks;
+    std::atomic<unsigned> bufferedMs{0};
     std::atomic<int> game{100}, chat{100}, balance{0};
     std::atomic<bool> stop{false}, started{false};
     std::array<std::atomic<int>,bandHz.size()> bands{};
@@ -227,6 +254,7 @@ inline void mix(const std::array<std::wstring,3>& ids, Controls& control) {
     Equalizer eq;
     GainRamp gameLevel(output.sampleRate), chatLevel(output.sampleRate);
     unsigned timeouts=0;
+    output.tunePlayback();
     game.start(); chat.start(); output.start();
     control.started=true;
     while (!control.stop.load()) {
@@ -246,7 +274,7 @@ inline void mix(const std::array<std::wstring,3>& ids, Controls& control) {
         if (control.eqOn.load())
             for (size_t i=0;i<curve.size();++i) curve[i]=control.bands[i].load();
         eq.configure(curve,output.sampleRate);
-        output.write([&](float* p, unsigned n){
+        UINT32 queued=output.write([&](float* p, unsigned n){
             std::array<float,3> peaks{};
             for (unsigned i = 0; i < n; ++i) {
                 Stereo gameSample=g.pop(), b=c.pop();
@@ -261,5 +289,6 @@ inline void mix(const std::array<std::wstring,3>& ids, Controls& control) {
             }
             for(size_t i=0;i<peaks.size();++i) control.peaks[i].observe(peaks[i]);
         });
+        control.bufferedMs=(queued*1000+output.sampleRate/2)/output.sampleRate;
     }
 }

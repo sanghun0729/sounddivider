@@ -18,7 +18,7 @@ inline void box(HDC dc, RECT r, COLORREF fill, COLORREF outline, int radius=0) {
 inline RECT units(HWND w, int x,int y,int right,int bottom) {
     RECT r{x,y,right,bottom}; MapDialogRect(w,&r); return r;
 }
-inline void backdrop(HWND w,HDC dc,bool live) {
+inline void backdrop(HWND w,HDC dc,bool live,bool guide) {
     RECT client{}; GetClientRect(w,&client); box(dc,client,background,background);
     for (RECT r : {units(w,12,48,352,218),units(w,359,48,564,218),units(w,12,225,564,337)})
         box(dc,r,panel,border,16);
@@ -28,7 +28,7 @@ inline void backdrop(HWND w,HDC dc,bool live) {
         int x=19+i*5, h=(i==1?7:i==0?4:5);
         box(dc,units(w,x,23-h,x+2,23+h),background,background,2);
     }
-    for(int y : {132,160,188}) box(dc,units(w,45,y,337,y+1),surface,surface);
+    if(!guide) for(int y : {132,160,188}) box(dc,units(w,45,y,337,y+1),surface,surface);
     box(dc,units(w,374,146,550,147),surface,surface);
     box(dc,units(w,14,349,18,353),live ? mint : rail,live ? mint : rail,5);
 }
@@ -141,9 +141,10 @@ inline void item(const DRAWITEMSTRUCT& d, int preset,bool enabledEq,bool running
         r.left+=5;
     } else {
         wchar_t buf[96]{}; GetWindowTextW(d.hwndItem,buf,96); label=buf;
-        if(id==16 || active) { fill=id==16 && running ? mint : purple; fg=background; }
+        if(id==16 || id==115 || active) { fill=id==16 && running ? mint : purple; fg=background; }
         if(d.itemState&ODS_SELECTED) fill=muted;
-        box(dc,r,id==16 ? background : panel,id==16 ? background : panel);
+        COLORREF bg=id==16 || id==44 ? background : panel;
+        box(dc,r,bg,bg);
         box(dc,r,fill,active || id==16 ? fill : border,10);
     }
     if(d.itemState&ODS_DISABLED) fg=muted;
