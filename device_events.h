@@ -3,13 +3,13 @@
 #include <wrl/implements.h>
 #include <atomic>
 
-// Callbacks run outside the UI thread. Coalesce bursts of endpoint property changes.
+// Callbacks run outside the UI thread. Coalesce bursts of endpoint changes.
 class DeviceEvents final : public Microsoft::WRL::RuntimeClass<
         Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IMMNotificationClient> {
     HWND window;
     std::atomic<bool> posted{false};
     HRESULT changed() {
-        if(!posted.exchange(true)) PostMessageW(window,message,0,0);
+        if(!posted.exchange(true) && !PostMessageW(window,message,0,0)) posted=false;
         return S_OK;
     }
 public:

@@ -31,8 +31,9 @@ struct Window {
     ULONGLONG detectUntil=0;
     ComPtr<IMMDeviceEnumerator> deviceSource;
     ComPtr<DeviceEvents> deviceEvents;
-    std::array<std::wstring,3> route{};
-    bool waiting=false, startupWait=false;
+    std::array<std::wstring,3> route{}, selectedIds{};
+    bool waiting=false, startupWait=false, settingsDirty=false;
+    bool initialized=false, installing=false, resumeAfterSetup=false, setupPrompt=false;
     std::future<void> tone;
     std::array<int,3> meterWidths{};
     ULONGLONG clipUntil=0;
@@ -44,6 +45,8 @@ struct Window {
     const wchar_t* keys[3] = {L"Game", L"Chat", L"Output"};
     explicit Window(HWND hwnd) : w(hwnd) {}
     ~Window() {
+        control.stop=true;
+        if(task.valid()) task.wait();
         if(deviceSource && deviceEvents) deviceSource->UnregisterEndpointNotificationCallback(deviceEvents.Get());
         DeleteObject(titleFont); DeleteObject(sectionFont);
     }
@@ -51,6 +54,39 @@ struct Window {
         return SendDlgItemMessageW(w,id,msg,a,b);
     }
     void status(const wchar_t* message) { SetDlgItemTextW(w,19,message); }
+    void settingsChanged() {
+        if(!initialized) return;
+        settingsDirty=true;
+        SetTimer(w,6,350,nullptr);
+    }
+    void saveSettings() {
+        KillTimer(w,6);
+        if(!settingsDirty) return;
+        bool ok=!ini.empty();
+        auto save=[&](const wchar_t* section,const wchar_t* key,int value) {
+            if(!ini.empty() && !WritePrivateProfileStringW(section,key,std::to_wstring(value).c_str(),ini.c_str()))
+                ok=false;
+        };
+        for(size_t i=0;i<bandHz.size();++i)
+            save(L"GameEQ",std::to_wstring(bandHz[i]).c_str(),control.bands[i].load());
+        save(L"GameEQ",L"Enabled",control.eqOn.load());
+        save(L"Levels",L"Game",control.game.load());
+        save(L"Levels",L"Chat",control.chat.load());
+        save(L"Levels",L"Balance",control.balance.load());
+        settingsDirty=!ok;
+        if(!ok) status(L"볼륨과 EQ를 저장하지 못했습니다. 사용자 폴더의 쓰기 권한을 확인하세요.");
+    }
+    bool saveRoute(const std::array<std::wstring,3>& ids) {
+        // Replace all three device IDs together so a partial write cannot mix two routes.
+        std::wstring section;
+        for(size_t i=0;i<ids.size();++i) {
+            section+=keys[i];
+            section+=L"=";
+            section+=ids[i];
+            section.push_back(0);
+        }
+        return !ini.empty() && WritePrivateProfileSectionW(L"Devices",section.c_str(),ini.c_str());
+    }
     void cancelAutoMixWait() {
         waiting=false; startupWait=false;
         if(!live) SetDlgItemTextW(w,16,L"믹싱 시작");
@@ -79,32 +115,57 @@ struct Window {
             return std::any_of(list.begin(),list.end(),[&](const Device& d){ return d.id==id; });
         });
     }
+    bool sameDevices(const std::vector<Device>& list) const {
+        return list.size()==options.size() && std::equal(list.begin(),list.end(),options.begin(),
+            [](const Device& a,const Device& b){ return a.id==b.id && a.name==b.name; });
+    }
+    bool choosingDevice() {
+        return send(10,CB_GETDROPPEDSTATE) || send(11,CB_GETDROPPEDSTATE) || send(12,CB_GETDROPPEDSTATE);
+    }
     void tryAutoMix() {
-        if(!waiting || detectUntil) return;
+        if(!waiting || installing || setupPrompt || choosingDevice()) return;
         try {
             auto list=devices();
-            if(!routeAvailable(list)) return;
-            refresh(&route);
-            if(!routeAvailable(options)) return;
+            bool ready=routeAvailable(list);
+            // Avoid rebuilding all three dropdowns on every retry while a device is absent.
+            if(ready || !sameDevices(list)) refresh(std::move(list),&route);
+            if(!ready) {
+                const wchar_t* roles[]={L"게임",L"채팅",L"출력"};
+                std::wstring missing;
+                for(int i=0;i<3;++i) {
+                    if(std::any_of(options.begin(),options.end(),[&](const Device& d){ return d.id==route[i]; })) continue;
+                    if(!missing.empty()) missing+=L" · ";
+                    missing+=roles[i];
+                }
+                status((missing+L" 장치 연결을 기다리는 중입니다. 연결되면 믹싱을 시작합니다.").c_str());
+                return;
+            }
             cancelAutoMixWait();
             launch();
         } catch(const AudioError&) { /* Windows audio can still be starting. */ }
     }
     void devicesChanged() {
-        deviceEvents->acknowledge();
+        if(deviceEvents) deviceEvents->acknowledge();
+        if(installing || setupPrompt) return;
         if(waiting) { tryAutoMix(); return; }
-        if(live) {
-            try { if(routeAvailable(devices())) return; }
-            catch(const AudioError&) { return; } // The audio worker also reports service loss.
-            finish(false);
-            waitForRoute(false);
-        }
+        try {
+            auto list=devices();
+            if(live) {
+                if(routeAvailable(list)) return;
+                finish();
+                waitForRoute(false);
+                tryAutoMix();
+            } else if(choosingDevice()) {
+                SetTimer(w,7,500,nullptr);
+            } else if(!sameDevices(list)) refresh(std::move(list));
+        } catch(const AudioError&) { /* A later device event or manual refresh can retry. */ }
     }
     void checkForUpdate() {
         updateCheck=updates::checkAtStartup();
         SetTimer(w,2,220,nullptr);
     }
     void pollUpdate() {
+        if(installing || setupPrompt) return;
         using namespace std::chrono_literals;
         if(updateCheck.valid() && updateCheck.wait_for(0ms)==std::future_status::ready) {
             KillTimer(w,2);
@@ -135,17 +196,18 @@ struct Window {
             close();
         }
     }
-    void refresh(const std::array<std::wstring,3>* preferred=nullptr) {
-        std::array<std::wstring,3> chosen;
+    void refresh(std::vector<Device> list,const std::array<std::wstring,3>* preferred=nullptr) {
         for(int i=0;i<3;++i) {
             int n=static_cast<int>(send(10+i,CB_GETCURSEL));
-            if(n>=0 && static_cast<size_t>(n)<options.size()) chosen[i]=options[n].id;
+            if(n>=0 && static_cast<size_t>(n)<options.size()) selectedIds[i]=options[n].id;
         }
-        options=devices();
+        options=std::move(list);
         for (int i=0; i<3; ++i) {
             wchar_t saved[512]{};
             GetPrivateProfileStringW(L"Devices",keys[i],L"",saved,512,ini.c_str());
-            const std::wstring wanted=preferred? (*preferred)[i] : chosen[i].empty()? saved : chosen[i];
+            if(preferred) selectedIds[i]=(*preferred)[i];
+            if(selectedIds[i].empty()) selectedIds[i]=saved;
+            const auto& wanted=selectedIds[i];
             send(10+i,CB_RESETCONTENT);
             int selected = -1;
             for (size_t n=0; n<options.size(); ++n) {
@@ -160,6 +222,9 @@ struct Window {
             }
             send(10+i,CB_SETCURSEL,selected);
         }
+    }
+    void refresh() {
+        refresh(devices());
         status(channels::available(options) ? L"세 장치를 확인하고 믹싱을 시작하세요." :
             L"게임과 채팅용 장치가 없으면 ‘가상 오디오 설치’를 누르세요.");
     }
@@ -171,17 +236,21 @@ struct Window {
         channels::applyNames(list);
         refresh();
         if(!channels::available(options)) throw std::runtime_error("Virtual endpoints are not ready");
+        wchar_t output[512]{};
+        GetPrivateProfileStringW(L"Devices",keys[2],L"",output,512,ini.c_str());
+        std::array<std::wstring,3> configured{L"",L"",output};
         for(size_t n=0;n<options.size();++n) {
             int role=channels::role(options[n]);
             if(role<0) continue;
             send(10+role,CB_SETCURSEL,n);
-            if(!WritePrivateProfileStringW(L"Devices",keys[role],options[n].id.c_str(),ini.c_str()))
-                throw std::runtime_error("Cannot save virtual audio channels");
+            configured[role]=options[n].id;
         }
+        if(!saveRoute(configured)) throw std::runtime_error("Cannot save virtual audio channels");
         pendingNames(false);
         status(L"게임·채팅 채널을 설정했습니다. 출력 장치를 선택하고 믹싱을 시작하세요.");
     }
     void setupBusy(bool busy) {
+        installing=busy;
         for(int id : {16,17,35}) EnableWindow(GetDlgItem(w,id),!busy);
     }
     void awaitChannels() {
@@ -190,16 +259,25 @@ struct Window {
         SetTimer(w,3,1000,nullptr);
         status(L"Windows에서 게임·채팅 장치를 확인하는 중입니다…");
     }
+    bool confirmSetup(const wchar_t* text,const wchar_t* title,UINT flags) {
+        // MessageBox pumps timers. Keep reconnect and update work paused until the choice returns.
+        setupPrompt=true;
+        int result=MessageBoxW(w,text,title,flags);
+        setupPrompt=false;
+        return result==IDYES;
+    }
     void setupChannels() {
         auto list=devices();
         if(channels::available(list)) {
-            if(MessageBoxW(w,L"기존 Voicemeeter 재생 장치 두 개를 사용합니다. Windows와 게임에 표시되는 이름을 변경할까요?\n\n게임   virtual audio(game)\n채팅   virtual audio(chat)",
-                L"가상 오디오 설정",MB_YESNO|MB_ICONQUESTION)!=IDYES) return;
+            if(!confirmSetup(L"기존 Voicemeeter 재생 장치 두 개를 사용합니다. Windows와 게임에 표시되는 이름을 변경할까요?\n\n게임   virtual audio(game)\n채팅   virtual audio(chat)",
+                L"가상 오디오 설정",MB_YESNO|MB_ICONQUESTION)) return;
+            cancelAutoMixWait();
             pendingNames(true);
-            configureChannels(list); return;
+            awaitChannels(); pollDriver(); return;
         }
-        if(MessageBoxW(w,L"VB-Audio의 Voicemeeter Banana를 설치하고 게임·채팅 채널을 자동으로 설정할까요?\n\nWindows 관리자 승인이 필요합니다. 드라이버 설치 후 PC를 재시작하고 Sound Divider를 열면 설정을 이어갑니다.\n\nVoicemeeter는 후원형 소프트웨어입니다. 개발사 및 후원 안내: www.voicemeeter.com",
-             L"가상 오디오 선택 설치",MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)!=IDYES) return;
+        if(!confirmSetup(L"VB-Audio의 Voicemeeter Banana를 설치하고 게임·채팅 채널을 자동으로 설정할까요?\n\nWindows 관리자 승인이 필요합니다. 드라이버 설치 후 PC를 재시작하고 Sound Divider를 열면 설정을 이어갑니다.\n\nVoicemeeter는 후원형 소프트웨어입니다. 개발사 및 후원 안내: www.voicemeeter.com",
+             L"가상 오디오 선택 설치",MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)) return;
+        cancelAutoMixWait();
         driverSetup=updates::prepareDriverSetup();
         setupBusy(true);
         status(L"VB-Audio 공식 설치 프로그램을 다운로드하는 중입니다…");
@@ -246,9 +324,12 @@ struct Window {
             status(message.c_str());
         }
         detectUntil=0; KillTimer(w,3); setupBusy(false);
+        if(IsDlgButtonChecked(w,37)==BST_CHECKED && resumeAfterSetup) loadAutoMix();
+        resumeAfterSetup=false;
     }
     void sliders() {
         int g = static_cast<int>(send(13,TBM_GETPOS)), c = static_cast<int>(send(14,TBM_GETPOS));
+        settingsChanged();
         control.game = g; control.chat = c; control.balance = static_cast<int>(send(15,TBM_GETPOS));
         SetDlgItemTextW(w,23,(std::to_wstring(g)+L"%").c_str());
         SetDlgItemTextW(w,24,(std::to_wstring(c)+L"%").c_str());
@@ -257,6 +338,7 @@ struct Window {
         SetDlgItemTextW(w,25,ratio.c_str());
     }
     void readCurve() {
+        settingsChanged();
         Curve curve{};
         for (int i=0;i<static_cast<int>(bandHz.size());++i) {
             int db=-static_cast<int>(send(50+i,TBM_GETPOS));
@@ -273,6 +355,7 @@ struct Window {
         readCurve();
     }
     void enableEq(bool on) {
+        settingsChanged();
         control.eqOn=on;
         SetDlgItemTextW(w,30,on ? L"EQ 켜짐" : L"EQ 꺼짐");
         for(int i=0;i<static_cast<int>(bandHz.size());++i) EnableWindow(GetDlgItem(w,50+i),on);
@@ -321,7 +404,7 @@ struct Window {
         bool automatic=GetPrivateProfileIntW(L"Startup",L"AutoMix",0,ini.c_str())!=0;
         CheckDlgButton(w,37,automatic? BST_CHECKED:BST_UNCHECKED);
         try { refresh(); }
-        catch(const std::exception&) { if(!automatic) throw; }
+        catch(const AudioError&) { status(L"Windows 오디오를 열 수 없습니다. 장치를 연결한 후 새로 고침을 누르세요."); }
         if(GetPrivateProfileIntW(L"VirtualAudio",L"PendingNames",0,ini.c_str())) awaitChannels();
         // A periodic readiness check still works if notification registration is unavailable.
         try {
@@ -329,19 +412,22 @@ struct Window {
             deviceEvents=Microsoft::WRL::Make<DeviceEvents>(w);
             if(deviceEvents) deviceSource->RegisterEndpointNotificationCallback(deviceEvents.Get());
         } catch(const AudioError&) {}
-        if(automatic) {
-            for(int i=0;i<3;++i) {
-                wchar_t saved[512]{};
-                GetPrivateProfileStringW(L"Devices",keys[i],L"",saved,512,ini.c_str());
-                if(!saved[0]) {
-                    status(L"세 장치를 선택하고 믹싱 시작을 한 번 누르면 다음 실행부터 자동으로 연결합니다.");
-                    return;
-                }
-                route[i]=saved;
+        initialized=true;
+        resumeAfterSetup=automatic && installing;
+        if(automatic && !installing) loadAutoMix();
+    }
+    void loadAutoMix() {
+        for(int i=0;i<3;++i) {
+            wchar_t saved[512]{};
+            GetPrivateProfileStringW(L"Devices",keys[i],L"",saved,512,ini.c_str());
+            if(!saved[0]) {
+                status(L"세 장치를 선택하고 믹싱 시작을 한 번 누르면 다음 실행부터 자동으로 연결합니다.");
+                return;
             }
-            waitForRoute(true);
-            tryAutoMix();
+            route[i]=saved;
         }
+        waitForRoute(true);
+        tryAutoMix();
     }
     void running(bool on) {
         live=on;
@@ -361,8 +447,6 @@ struct Window {
         if (ids[0]==ids[1] || ids[0]==ids[2] || ids[1]==ids[2]) {
             status(L"게임, 채팅, 출력 장치를 각각 다르게 선택하세요."); return;
         }
-        for (int i=0; i<3; ++i)
-            WritePrivateProfileStringW(L"Devices",keys[i],ids[i].c_str(),ini.c_str());
         route=ids;
         launch();
     }
@@ -374,11 +458,14 @@ struct Window {
         running(true); status(L"오디오 장치를 여는 중입니다…");
         SetTimer(w,1,80,nullptr);
     }
+    void confirmRoute() {
+        if(!starting || !control.started.load()) return;
+        starting=false;
+        if(!saveRoute(route)) status(L"장치 설정을 저장하지 못했습니다. 사용자 폴더 권한을 확인하세요.");
+        else if(live) status(L"믹싱 중 · 게임과 채팅 볼륨을 조절하세요.");
+    }
     void updateMeters() {
-        if(live && starting && control.started.load()) {
-            starting=false;
-            status(L"믹싱 중 · 게임과 채팅 볼륨을 조절하세요.");
-        }
+        confirmRoute();
         for(size_t i=0;i<meterWidths.size();++i) {
             float peak=control.peaks[i].take();
             if(i==2 && live && peak>1.f) clipUntil=GetTickCount64()+1200;
@@ -422,8 +509,15 @@ struct Window {
         catch (const AudioError& error) {
             if(workerEnded) {
                 if(error.code==AUDCLNT_E_DEVICE_INVALIDATED || error.code==AUDCLNT_E_RESOURCES_INVALIDATED ||
+                   error.code==AUDCLNT_E_DEVICE_IN_USE || error.code==AUDCLNT_E_ENDPOINT_CREATE_FAILED ||
+                   error.code==HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED) ||
+                   error.code==HRESULT_FROM_WIN32(RPC_S_SERVER_UNAVAILABLE) ||
                    error.code==AUDCLNT_E_SERVICE_NOT_RUNNING || error.code==HRESULT_FROM_WIN32(ERROR_NOT_FOUND))
+                {
                     waitForRoute(false);
+                    if(error.code==AUDCLNT_E_DEVICE_IN_USE)
+                        status(L"다른 앱이 장치를 사용 중입니다. 장치를 사용할 수 있게 되면 다시 연결합니다.");
+                }
                 else status((L"믹싱을 시작할 수 없습니다. 장치 설정을 확인하세요. "+
                              std::wstring(error.what(),error.what()+strlen(error.what()))).c_str());
             }
@@ -433,14 +527,7 @@ struct Window {
     void close() {
         cancelAutoMixWait();
         finish();
-        for(size_t i=0;i<bandHz.size();++i)
-            WritePrivateProfileStringW(L"GameEQ",std::to_wstring(bandHz[i]).c_str(),
-                std::to_wstring(control.bands[i].load()).c_str(),ini.c_str());
-        WritePrivateProfileStringW(L"GameEQ",L"Enabled",control.eqOn.load()? L"1" : L"0",ini.c_str());
-        const wchar_t* names[] = {L"Game", L"Chat", L"Balance"};
-        for (int i=0; i<3; ++i)
-            WritePrivateProfileStringW(L"Levels",names[i],
-                std::to_wstring(static_cast<int>(send(13+i,TBM_GETPOS))).c_str(),ini.c_str());
+        saveSettings();
         EndDialog(w,0);
     }
 };
@@ -502,7 +589,13 @@ INT_PTR CALLBACK dialog(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             case 31: ui->applyCurve(flat); return TRUE;
             case 32: ui->applyCurve(bass); return TRUE;
             case 33: ui->applyCurve(footsteps); return TRUE;
-            case 35: ui->cancelAutoMixWait(); ui->setupChannels(); return TRUE;
+            case 35:
+                if(ui->package.valid()) {
+                    ui->status(L"앱 업데이트가 끝난 후 가상 오디오를 설치하세요.");
+                    return TRUE;
+                }
+                if(!ui->live && !ui->installing) ui->setupChannels();
+                return TRUE;
             case 36: case 37: ui->changeStartupOption(LOWORD(wp)); return TRUE;
             case IDCANCEL: ui->close(); return TRUE;
             } break;
@@ -513,11 +606,16 @@ INT_PTR CALLBACK dialog(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             if(wp==3) { ui->pollDriver(); return TRUE; }
             if(wp==4) { ui->tryAutoMix(); return TRUE; }
             if(wp==5) { ui->pollTone(); return TRUE; }
+            if(wp==6) { ui->saveSettings(); return TRUE; }
+            if(wp==7) { KillTimer(w,7); ui->devicesChanged(); return TRUE; }
             if(wp!=1) return FALSE;
             ui->updateMeters();
             if (ui->task.valid() && ui->task.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
                 ui->finish(true);
             return TRUE;
+        case WM_QUERYENDSESSION:
+            ui->saveSettings();
+            return FALSE; // Let the default dialog procedure approve logoff.
         case WM_CLOSE: ui->close(); return TRUE;
         case WM_NCDESTROY: SetWindowLongPtrW(w,DWLP_USER,0); delete ui; break;
         }

@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 import uuid
 from github_release import GitHub, WEB
@@ -117,6 +118,23 @@ def verify_live(store,version,get):
     return item
 
 
+def wait_for_public_release(store,version,get=live_get):
+    # GitHub can briefly serve the previous latest redirect after publishing.
+    for delay in (0,2,5,10,20):
+        if delay:
+            time.sleep(delay)
+        try:
+            return verify_live(store,version,get)
+        except urllib.error.HTTPError as error:
+            if error.code not in (404,408,429) and error.code<500:
+                raise
+            failure=error
+        except (urllib.error.URLError,TimeoutError,ConnectionError,RuntimeError) as error:
+            failure=error
+    raise RuntimeError(f'공개 파일 확인 실패 · {failure} · 확인만 재시도하려면 '
+                       f'python distribution/release.py complete {version}') from failure
+
+
 def db(store):
     conn=sqlite3.connect(store/'release-notices.sqlite3',timeout=120,isolation_level=None)
     conn.execute('CREATE TABLE IF NOT EXISTS notices(version TEXT PRIMARY KEY, payload TEXT NOT NULL, '
@@ -188,7 +206,7 @@ def main():
               args.notes or ROOT/'release-notes'/(args.version+'.md'),GitHub(),args.buildinfo)
     else:
         if args.action=='complete':
-            item=verify_live(STORE,args.version,live_get)
+            item=wait_for_public_release(STORE,args.version)
             # The already-shipped 0.3.0 only gets an SBOM backfill. Do not announce it retroactively.
             if tuple(map(int,args.version.split('.')))<=(0,3,0):
                 print('기존 배포 파일과 SBOM 검증 완료'); return

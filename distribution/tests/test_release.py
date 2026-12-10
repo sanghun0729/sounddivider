@@ -122,6 +122,24 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'배포 성공'): release.retry(self.store,self.v,self.send)
         self.assertFalse(self.sent)
 
+    def test_public_check_retries_stale_redirect_and_still_verifies_assets(self):
+        self.stage()
+        (self.store/'manifest').write_bytes(self.signed)
+        attempts=[]
+        def get(path):
+            attempts.append(path)
+            if len(attempts)==1: return b'old manifest'
+            return self.gh.assets[path.split('/')[-1]]
+        with patch.object(release.time,'sleep'):
+            item=release.wait_for_public_release(self.store,self.v,get)
+            self.assertEqual(item['sha256'],self.hash)
+            self.assertEqual(attempts.count('latest/download/manifest'),2)
+            self.gh.assets['SoundDivider.exe']=b'corrupt'
+            with self.assertRaisesRegex(RuntimeError,'다운로드 검증 실패'):
+                release.wait_for_public_release(self.store,self.v,get)
+        with self.assertRaisesRegex(ValueError,'배포 성공'):
+            release.retry(self.store,self.v,self.send)
+
     def test_stale_latest_manifest_blocks_notice(self):
         self.stage()
         self.gh.assets['manifest']=b'old manifest'

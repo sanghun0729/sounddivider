@@ -121,6 +121,21 @@ void verify() {
 }
 void verifyBands() {
     for(unsigned hz : {44100u,48000u,96000u}) {
+        GainRamp ramp(hz);
+        ramp.set(1.f);
+        if(ramp.advance()!=1.f) throw std::runtime_error("Initial gain changed");
+        ramp.set(0.f);
+        float previous=1.f;
+        for(unsigned i=0;i<hz/200;++i) {
+            ramp.set(0.f);
+            float next=ramp.advance();
+            if(next>previous || previous-next>.006f) throw std::runtime_error("Abrupt gain step");
+            previous=next;
+        }
+        if(previous!=0.f) throw std::runtime_error("Mute did not reach zero");
+        ramp.set(2.f);
+        for(unsigned i=0;i<hz/200;++i) ramp.advance();
+        if(ramp.advance()!=2.f) throw std::runtime_error("Gain drift");
         Equalizer flatEq; flatEq.configure(flat,hz); uint32_t seed=17;
         for(unsigned i=0;i<hz;++i) {
             seed=1664525u*seed+1013904223u;

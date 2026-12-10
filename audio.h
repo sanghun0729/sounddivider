@@ -187,6 +187,29 @@ struct PeakMeter {
     }
     float take() { return value.exchange(0,std::memory_order_relaxed); }
 };
+// Interpolate gain changes over 5 ms, then use the exact requested gain.
+class GainRamp {
+    const unsigned duration;
+    unsigned remaining=0;
+    float gain=0, target=0, step=0;
+    bool initialized=false;
+public:
+    explicit GainRamp(unsigned sampleRate) : duration(std::max(1u,sampleRate/200)) {}
+    void set(float next) {
+        if(!initialized) {
+            gain=target=next;
+            initialized=true;
+        } else if(next!=target) {
+            target=next;
+            remaining=duration;
+            step=(target-gain)/duration;
+        }
+    }
+    float advance() {
+        if(remaining) gain=--remaining ? gain+step : target;
+        return gain;
+    }
+};
 struct Controls {
     std::array<PeakMeter,3> peaks;
     std::atomic<int> game{100}, chat{100}, balance{0};
@@ -202,16 +225,23 @@ inline void mix(const std::array<std::wstring,3>& ids, Controls& control) {
     Endpoint game(ids[0], true, output.sampleRate), chat(ids[1], true, output.sampleRate);
     Channel g(output.sampleRate), c(output.sampleRate);
     Equalizer eq;
+    GainRamp gameLevel(output.sampleRate), chatLevel(output.sampleRate);
+    unsigned timeouts=0;
     game.start(); chat.start(); output.start();
     control.started=true;
     while (!control.stop.load()) {
-        if (WaitForSingleObject(output.ready, 250) == WAIT_FAILED)
-            throw std::runtime_error("Output event failed");
+        DWORD event=WaitForSingleObject(output.ready,250);
+        if(event==WAIT_FAILED) throw std::runtime_error("Output event failed");
+        // A sleeping USB device can stop signalling without returning a WASAPI error.
+        timeouts=event==WAIT_TIMEOUT ? timeouts+1 : 0;
+        if(timeouts>=12) throw AudioError(AUDCLNT_E_DEVICE_INVALIDATED,"Playback stalled");
         game.drain([&](const float* p, unsigned n){ g.push(p,n); });
         chat.drain([&](const float* p, unsigned n){ c.push(p,n); });
         int balance = control.balance.load();
         float gameGain = control.game.load() * (100 - (std::max)(0,balance)) / 10000.f;
         float chatGain = control.chat.load() * (100 + (std::min)(0,balance)) / 10000.f;
+        gameLevel.set(gameGain);
+        chatLevel.set(chatGain);
         Curve curve{};
         if (control.eqOn.load())
             for (size_t i=0;i<curve.size();++i) curve[i]=control.bands[i].load();
@@ -223,7 +253,8 @@ inline void mix(const std::array<std::wstring,3>& ids, Controls& control) {
                 peaks[0]=std::max(peaks[0],peakOf(gameSample));
                 peaks[1]=std::max(peaks[1],peakOf(b));
                 Stereo a=eq.process(gameSample);
-                Stereo sum{a.left*gameGain+b.left*chatGain,a.right*gameGain+b.right*chatGain};
+                float gLevel=gameLevel.advance(), cLevel=chatLevel.advance();
+                Stereo sum{a.left*gLevel+b.left*cLevel,a.right*gLevel+b.right*cLevel};
                 peaks[2]=std::max(peaks[2],peakOf(sum));
                 *p++ = std::clamp(sum.left,-1.f,1.f);
                 *p++ = std::clamp(sum.right,-1.f,1.f);
