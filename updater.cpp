@@ -1,4 +1,5 @@
 #include "updater.h"
+#include "update_path.h"
 #include "version.h"
 #include <bcrypt.h>
 #include <shlobj.h>
@@ -168,10 +169,7 @@ bool launch(const fs::path& app,std::wstring args,HANDLE inherited=nullptr) {
     return ok!=FALSE;
 }
 void finish(HANDLE parent) {
-    wchar_t path[32768]; DWORD size=32768;
-    require(GetProcessId(parent)!=GetCurrentProcessId() && QueryFullProcessImageNameW(parent,0,path,&size),
-            "Find running client");
-    fs::path target(path), source=module();
+    fs::path target=previousClient(parent), source=module();
     require(version(fileVersion(target))<version(fileVersion(source)),"Installed version changed");
     Temp next{target.parent_path()/(uniqueName()+L".tmp")};
     require(CopyFileW(source.c_str(),next.path.c_str(),TRUE)!=0,"Cannot write to application directory");

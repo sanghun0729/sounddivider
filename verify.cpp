@@ -1,5 +1,6 @@
 #include "audio.h"
 #include "channels.h"
+#include "update_path.h"
 #include <cstdio>
 #include <future>
 #include <chrono>
@@ -200,6 +201,29 @@ void verify(bool latencyOnly) {
     if(!found) throw std::runtime_error("Missing test tone on selected output");
     puts("Output-only 440 Hz tone, mixer stopped PASS");
 }
+void verifyExitedClient() {
+    wchar_t exe[32768]{};
+    if(!GetModuleFileNameW(nullptr,exe,32768)) throw std::runtime_error("Find test executable");
+    std::wstring command=L"\""+std::wstring(exe)+L"\" --exit-immediately";
+    STARTUPINFOW startup{};
+    startup.cb=sizeof(startup);
+    PROCESS_INFORMATION child{};
+    if(!CreateProcessW(exe,command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,
+                       nullptr,nullptr,&startup,&child)) throw std::runtime_error("Launch update path test");
+    CloseHandle(child.hThread);
+    HANDLE limited=nullptr;
+    BOOL copied=DuplicateHandle(GetCurrentProcess(),child.hProcess,GetCurrentProcess(),&limited,
+                                SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,TRUE,0);
+    CloseHandle(child.hProcess);
+    if(!copied) throw std::runtime_error("Duplicate client handle");
+    try {
+        if(WaitForSingleObject(limited,10000)!=WAIT_OBJECT_0 ||
+           !std::filesystem::equivalent(updates::previousClient(limited),exe))
+            throw std::runtime_error("Wrong update target after client exit");
+    } catch(...) { CloseHandle(limited); throw; }
+    CloseHandle(limited);
+    puts("Update target after client exit PASS");
+}
 void verifyBands() {
     for(unsigned hz : {44100u,48000u,96000u}) {
         GainRamp ramp(hz);
@@ -249,7 +273,8 @@ void verifyBands() {
 }
 }
 int main(int argc,char** argv) {
-    try { verifyBands(); if (argc==2 && std::string(argv[1])=="--dsp") return 0;
+    if(argc==2 && std::string(argv[1])=="--exit-immediately") return 0;
+    try { verifyExitedClient(); verifyBands(); if (argc==2 && std::string(argv[1])=="--dsp") return 0;
           ComScope com; verify(argc==2 && std::string(argv[1])=="--latency"); puts("PASS"); }
     catch(const std::exception& e){ fprintf(stderr,"%s\n",e.what()); return 1; }
     return 0;
